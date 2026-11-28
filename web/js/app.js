@@ -1,0 +1,2058 @@
+// GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
+
+import { t } from "./i18n.js";
+import { THEMES, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt } from "./themes.js";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
+
+const DEFAULT_GLOBAL = {
+  unitSystem: "metric",
+  timeSyncMs: 0,
+  snowBoost: 0.55,
+  opacity: 1.0,
+};
+
+const DEFAULT_FILTERS = {
+  min_fix: 3,
+  max_dop: 6.0,
+  max_speed: 250,
+  max_jump: 25,
+  smooth_gps: 5,
+  smooth_imu: 5,
+  repair: 1,
+};
+
+const state = {
+  lang: "ca",
+  webMode: false,         // true when hosted statically (e.g. GitHub Pages) without Python backend
+  demoPlaying: false,
+  demoTimer: null,
+  browserRawGpmf: null,
+  browserVideoUrl: null,
+  browserVideoName: "Demo_BoiTaull_Hero11.MP4",
+
+  serverInfo: null,
+  videos: [],
+  currentVideoPath: null,
+  videoMeta: null,
+  telemetry: null,
+  useProxy: false,
+  proxyStatus: { status: "none", progress: 0 },
+
+  themeId: "redbull-alpine",
+  safeArea: "off",
+  snapEnabled: true,
+  cleanPreview: false,
+  leftTab: "widgets",
+  selectedWidgetId: null,
+  widgets: [],
+  customPatterns: [],
+
+  global: { ...DEFAULT_GLOBAL },
+  filters: { ...DEFAULT_FILTERS },
+  lanes: { speed: true, alt: true, g: true },
+
+  currentTime: 0,
+  trimStart: 0,
+  trimEnd: 0,
+
+  history: [],
+  historyIdx: -1,
+
+  exporting: false,
+  exportCancelled: false,
+  activeExportJobId: null,
+  suggestedPresetId: null,
+};
+
+let widgetUidCounter = 1;
+const $ = (id) => document.getElementById(id);
+
+const videoEl = $("videoEl");
+const demoBgCanvas = $("demoBgCanvas");
+const hudCanvas = $("hudCanvas");
+const hudCtx = hudCanvas.getContext("2d");
+const timelineCanvas = $("timelineCanvas");
+const timelineTooltip = $("timelineTooltip");
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = $("toastEl");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+// ---- 50-Step Undo / Redo ----
+function snapshotState() {
+  return JSON.stringify({ themeId: state.themeId, widgets: state.widgets, global: state.global });
+}
+
+function pushHistory() {
+  const snap = snapshotState();
+  if (state.history[state.historyIdx] === snap) return;
+  state.history = state.history.slice(0, state.historyIdx + 1);
+  state.history.push(snap);
+  if (state.history.length > 50) state.history.shift();
+  state.historyIdx = state.history.length - 1;
+  updateUndoButtons();
+}
+
+function applySnapshot(snapStr) {
+  const data = JSON.parse(snapStr);
+  state.themeId = data.themeId;
+  state.widgets = data.widgets;
+  state.global = data.global;
+  $("themeSelect").value = state.themeId;
+  renderWidgetHandles();
+  renderLeftDock();
+  renderInspector();
+  drawCurrentHud();
+  updateUndoButtons();
+}
+
+function undo() { if (state.historyIdx > 0) { state.historyIdx--; applySnapshot(state.history[state.historyIdx]); showToast("Desfet"); } }
+function redo() { if (state.historyIdx < state.history.length - 1) { state.historyIdx++; applySnapshot(state.history[state.historyIdx]); showToast("Refet"); } }
+function updateUndoButtons() {
+  $("btnUndo").disabled = state.historyIdx <= 0;
+  $("btnRedo").disabled = state.historyIdx >= state.history.length - 1;
+}
+
+// ---- Widget Helpers ----
+function findFreeSlot(w, h) {
+  const candidates = [
+    [0.37, 0.22], [0.37, 0.38], [0.03, 0.30], [0.74, 0.34],
+    [0.32, 0.52], [0.03, 0.50], [0.74, 0.50], [0.28, 0.16],
+  ];
+  const overlaps = (ax, ay, aw, ah, b) =>
+    ax < b.x + b.w + 0.015 && ax + aw + 0.015 > b.x && ay < b.y + b.h + 0.015 && ay + ah + 0.015 > b.y;
+  for (const [cx, cy] of candidates) {
+    const x = Math.max(0.02, Math.min(0.98 - w, cx));
+    const y = Math.max(0.03, Math.min(0.96 - h, cy));
+    if (!state.widgets.some((other) => other.visible !== false && overlaps(x, y, w, h, other))) {
+      return { x, y };
+    }
+  }
+  return { x: Math.max(0.02, Math.min(0.96 - w, 0.35)), y: Math.max(0.04, Math.min(0.95 - h, 0.35)) };
+}
+
+function createWidget(type, overrides = {}) {
+  const cat = getCatalogItem(type);
+  const id = `w_${widgetUidCounter++}_${Date.now().toString(36)}`;
+  const w = overrides.w ?? (cat?.defW || 0.20);
+  const h = overrides.h ?? (cat?.defH || 0.16);
+  const pos = (overrides.x === undefined || overrides.y === undefined) ? findFreeSlot(w, h) : { x: overrides.x, y: overrides.y };
+  return {
+    id,
+    type,
+    x: overrides.x ?? pos.x,
+    y: overrides.y ?? pos.y,
+    w,
+    h,
+    opacity: overrides.opacity ?? 1.0,
+    visible: overrides.visible ?? true,
+    props: { ...(cat?.defProps || {}), ...(overrides.props || {}) },
+  };
+}
+
+function applyPreset(presetObj, silent = false) {
+  if (!presetObj) return;
+  state.themeId = presetObj.theme || state.themeId;
+  $("themeSelect").value = state.themeId;
+  state.widgets = (presetObj.widgets || []).map((w) => createWidget(w.type, w));
+  state.selectedWidgetId = null;
+  if (presetObj.id === "vertical_reels") {
+    state.safeArea = "9:16";
+    $("safeAreaSelect").value = "9:16";
+    renderSafeAreaGuides();
+  }
+  pushHistory();
+  renderWidgetHandles();
+  renderLeftDock();
+  renderInspector();
+  drawCurrentHud();
+  if (!silent) showToast(`Plantilla aplicada: ${presetObj.name_ca || presetObj.name}`);
+}
+
+// ---- Animated Alpine Backdrop (for GitHub Pages Demo Mode without private video!) ----
+function drawDemoBackdrop(w, h, tSec) {
+  if (!state.webMode || state.browserVideoUrl) {
+    demoBgCanvas.style.display = "none";
+    videoEl.style.display = "block";
+    return;
+  }
+  demoBgCanvas.style.display = "block";
+  videoEl.style.display = "none";
+  if (demoBgCanvas.width !== w || demoBgCanvas.height !== h) {
+    demoBgCanvas.width = w;
+    demoBgCanvas.height = h;
+  }
+  const ctx = demoBgCanvas.getContext("2d");
+  const smp = sampleTelemetryAt(state.telemetry, tSec);
+  const rollRad = ((smp?.roll || 0) * Math.PI) / 180 * 0.35;
+
+  ctx.save();
+  // Sky gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, h * 0.55);
+  sky.addColorStop(0, "#10284e");
+  sky.addColorStop(0.55, "#3a78b5");
+  sky.addColorStop(1, "#bcd8ee");
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.translate(w * 0.5, h * 0.42);
+  ctx.rotate(-rollRad);
+
+  // Pyrenees mountain peaks
+  ctx.fillStyle = "#5f7a98";
+  ctx.beginPath();
+  ctx.moveTo(-w, h * 0.2);
+  ctx.lineTo(-w * 0.55, -h * 0.16);
+  ctx.lineTo(-w * 0.25, -h * 0.04);
+  ctx.lineTo(w * 0.08, -h * 0.22);
+  ctx.lineTo(w * 0.38, -h * 0.06);
+  ctx.lineTo(w * 0.65, -h * 0.18);
+  ctx.lineTo(w, h * 0.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bright snowy ski piste (great for testing Snow Contrast slider!)
+  const snow = ctx.createLinearGradient(0, -h * 0.02, 0, h * 0.72);
+  snow.addColorStop(0, "#eef5fc");
+  snow.addColorStop(0.5, "#dde8f3");
+  snow.addColorStop(1, "#c4d4e4");
+  ctx.fillStyle = snow;
+  ctx.fillRect(-w, 0, w * 2, h);
+
+  // Moving perspective corduroy lines
+  const speed = smp?.speed_kmh || 40;
+  const phase = (tSec * (speed * 0.08)) % 1;
+  ctx.strokeStyle = "rgba(130, 155, 185, 0.28)";
+  ctx.lineWidth = 1.5;
+  for (let i = 1; i <= 14; i++) {
+    const f = Math.pow((i - phase) / 14, 2.2);
+    const y = f * h * 0.68;
+    ctx.beginPath();
+    ctx.moveTo(-w, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Subtle demo watermark
+  ctx.fillStyle = "rgba(12, 22, 40, 0.58)";
+  ctx.font = `700 ${Math.max(10, Math.min(12, w * 0.02))}px 'JetBrains Mono', monospace`;
+  ctx.textAlign = "center";
+  ctx.fillText("DEMO WEB · Clica 'Obrir vídeo...' per carregar el teu MP4 GoPro (100% privat)", w * 0.5, h * 0.44);
+}
+
+// ---- Stage Sizing & HUD Drawing ----
+function layoutStage() {
+  const area = $("stageArea");
+  const frame = $("stageFrame");
+  const banner = $("smartBanner");
+  const bannerH = banner && !banner.classList.contains("hidden") ? banner.offsetHeight + 8 : 0;
+  const ar = state.videoMeta ? state.videoMeta.width / state.videoMeta.height : 8 / 7;
+  const maxW = Math.max(240, area.clientWidth - 28);
+  const maxH = Math.max(160, area.clientHeight - 74 - bannerH);
+
+  let fw = maxW, fh = fw / ar;
+  if (fh > maxH) { fh = maxH; fw = fh * ar; }
+  fw = Math.round(fw);
+  fh = Math.round(fh);
+  frame.style.width = `${fw}px`;
+  frame.style.height = `${fh}px`;
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  hudCanvas.width = Math.round(fw * dpr);
+  hudCanvas.height = Math.round(fh * dpr);
+
+  renderSafeAreaGuides();
+  renderWidgetHandles();
+  drawCurrentHud();
+  renderTimeline(timelineCanvas, state);
+}
+
+function drawCurrentHud() {
+  if (!hudCanvas.width || !hudCanvas.height) return;
+  const dpr = hudCanvas.width / Math.max(1, hudCanvas.clientWidth || 1);
+  const lw = hudCanvas.width / dpr;
+  const lh = hudCanvas.height / dpr;
+  if (state.webMode && !state.browserVideoUrl) {
+    drawDemoBackdrop(Math.round(lw), Math.round(lh), state.currentTime);
+  }
+  hudCtx.save();
+  hudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  renderHudFrame(hudCtx, lw, lh, state, state.currentTime);
+  hudCtx.restore();
+}
+
+function getAspectCropRect(aspect) {
+  if (!aspect || aspect === "off" || aspect === "original" || !state.videoMeta) {
+    return { x: 0, y: 0, w: 1, h: 1 };
+  }
+  const ratios = { "16:9": 16 / 9, "9:16": 9 / 16, "4:3": 4 / 3, "1:1": 1.0 };
+  const target = ratios[aspect];
+  if (!target) return { x: 0, y: 0, w: 1, h: 1 };
+  const srcAr = state.videoMeta.width / state.videoMeta.height;
+  if (srcAr > target + 0.005) { const w = target / srcAr; return { x: (1 - w) / 2, y: 0, w, h: 1 }; }
+  if (srcAr < target - 0.005) { const h = srcAr / target; return { x: 0, y: (1 - h) / 2, w: 1, h }; }
+  return { x: 0, y: 0, w: 1, h: 1 };
+}
+
+function renderSafeAreaGuides() {
+  const layer = $("safeMaskLayer");
+  layer.innerHTML = "";
+  if (state.safeArea === "off") return;
+  const r = getAspectCropRect(state.safeArea);
+  const box = document.createElement("div");
+  box.className = "safe-mask-crop";
+  box.style.left = `${r.x * 100}%`;
+  box.style.top = `${r.y * 100}%`;
+  box.style.width = `${r.w * 100}%`;
+  box.style.height = `${r.h * 100}%`;
+  box.innerHTML = `<div class="safe-mask-tag">ZONA ${state.safeArea}</div>`;
+  if (state.safeArea === "9:16") {
+    box.innerHTML += `
+      <div class="tiktok-deadzone" style="top:0;left:0;right:0;height:9%;">TOP UI</div>
+      <div class="tiktok-deadzone" style="right:0;top:38%;width:17%;height:38%;">BOTONS</div>
+      <div class="tiktok-deadzone" style="bottom:0;left:0;right:0;height:21%;">TEXT / ÀUDIO REELS</div>
+    `;
+  }
+  layer.appendChild(box);
+}
+
+// ---- Drag, Resize & Magnetic Snap ----
+function computeSnap(movingId, rect) {
+  if (!state.snapEnabled) return { rect, lines: [] };
+  const thresh = 0.012;
+  const lines = [];
+  const xTargets = [0.02, 0.5, 0.98, 1 / 3, 2 / 3];
+  const yTargets = [0.03, 0.5, 0.97, 1 / 3, 2 / 3];
+
+  if (state.safeArea !== "off") {
+    const c = getAspectCropRect(state.safeArea);
+    xTargets.push(c.x + 0.015, c.x + c.w - 0.015);
+    yTargets.push(c.y + 0.02, c.y + c.h - 0.02);
+  }
+  for (const w of state.widgets) {
+    if (w.id === movingId || w.visible === false) continue;
+    xTargets.push(w.x, w.x + w.w / 2, w.x + w.w);
+    yTargets.push(w.y, w.y + w.h / 2, w.y + w.h);
+  }
+
+  let { x, y, w, h } = rect;
+  let bestDx = thresh + 1, snapX = null;
+  for (const tx of xTargets) {
+    for (const anchor of [x, x + w / 2, x + w]) {
+      const d = tx - anchor;
+      if (Math.abs(d) < Math.abs(bestDx)) { bestDx = d; snapX = tx; }
+    }
+  }
+  if (Math.abs(bestDx) <= thresh && snapX !== null) {
+    x += bestDx;
+    lines.push({ orient: "vertical", pos: snapX, isCenter: Math.abs(snapX - 0.5) < 0.002 });
+  }
+
+  let bestDy = thresh + 1, snapY = null;
+  for (const ty of yTargets) {
+    for (const anchor of [y, y + h / 2, y + h]) {
+      const d = ty - anchor;
+      if (Math.abs(d) < Math.abs(bestDy)) { bestDy = d; snapY = ty; }
+    }
+  }
+  if (Math.abs(bestDy) <= thresh && snapY !== null) {
+    y += bestDy;
+    lines.push({ orient: "horizontal", pos: snapY, isCenter: Math.abs(snapY - 0.5) < 0.002 });
+  }
+  return { rect: { x, y, w, h }, lines };
+}
+
+function showSnapLines(lines) {
+  const layer = $("snapLinesLayer");
+  layer.innerHTML = "";
+  for (const l of lines) {
+    const el = document.createElement("div");
+    el.className = `snap-line ${l.orient}${l.isCenter ? " center" : ""}`;
+    if (l.orient === "vertical") el.style.left = `${l.pos * 100}%`;
+    else el.style.top = `${l.pos * 100}%`;
+    layer.appendChild(el);
+  }
+}
+
+function renderWidgetHandles() {
+  const layer = $("widgetHandlesLayer");
+  layer.innerHTML = "";
+  const frame = $("stageFrame");
+
+  for (const w of state.widgets) {
+    if (w.visible === false) continue;
+    const cat = getCatalogItem(w.type);
+    const box = document.createElement("div");
+    box.className = `widget-box${w.id === state.selectedWidgetId ? " selected" : ""}`;
+    box.style.left = `${w.x * 100}%`;
+    box.style.top = `${w.y * 100}%`;
+    box.style.width = `${w.w * 100}%`;
+    box.style.height = `${w.h * 100}%`;
+    box.dataset.wid = w.id;
+
+    const label = state.lang === "ca" ? (cat?.name_ca || w.type) : (cat?.name_en || w.type);
+    box.innerHTML = `
+      <div class="wb-label">${cat?.icon || ""} ${label}</div>
+      <div class="resize-handle nw" data-handle="nw"></div>
+      <div class="resize-handle ne" data-handle="ne"></div>
+      <div class="resize-handle sw" data-handle="sw"></div>
+      <div class="resize-handle se" data-handle="se"></div>
+    `;
+
+    box.addEventListener("mousedown", (e) => {
+      e.stopPropagation();
+      const handle = e.target.dataset.handle;
+      selectWidget(w.id);
+
+      const fRect = frame.getBoundingClientRect();
+      const startMx = e.clientX, startMy = e.clientY;
+      const orig = { x: w.x, y: w.y, w: w.w, h: w.h };
+      let moved = false;
+
+      const onMove = (ev) => {
+        const dx = (ev.clientX - startMx) / fRect.width;
+        const dy = (ev.clientY - startMy) / fRect.height;
+        if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) moved = true;
+
+        let next = { ...orig };
+        if (!handle) {
+          next.x = Math.max(-0.05, Math.min(0.98 - orig.w, orig.x + dx));
+          next.y = Math.max(-0.05, Math.min(0.98 - orig.h, orig.y + dy));
+          if (!ev.altKey) {
+            const snapped = computeSnap(w.id, next);
+            next = snapped.rect;
+            showSnapLines(snapped.lines);
+          } else showSnapLines([]);
+        } else {
+          if (handle.includes("e")) next.w = Math.max(0.06, Math.min(1 - orig.x, orig.w + dx));
+          if (handle.includes("s")) next.h = Math.max(0.035, Math.min(1 - orig.y, orig.h + dy));
+          if (handle.includes("w")) { const nw = Math.max(0.06, orig.w - dx); next.x = orig.x + (orig.w - nw); next.w = nw; }
+          if (handle.includes("n")) { const nh = Math.max(0.035, orig.h - dy); next.y = orig.y + (orig.h - nh); next.h = nh; }
+        }
+
+        w.x = next.x; w.y = next.y; w.w = next.w; w.h = next.h;
+        box.style.left = `${w.x * 100}%`;
+        box.style.top = `${w.y * 100}%`;
+        box.style.width = `${w.w * 100}%`;
+        box.style.height = `${w.h * 100}%`;
+        drawCurrentHud();
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        showSnapLines([]);
+        if (moved) { pushHistory(); renderInspector(); }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+    layer.appendChild(box);
+  }
+}
+
+function selectWidget(id) {
+  state.selectedWidgetId = id;
+  $("btnDeselectWidget").style.display = id ? "inline-flex" : "none";
+  $("inspectorTitle").textContent = id ? t(state.lang, "inspectorWidget") : t(state.lang, "inspectorGlobal");
+  document.querySelectorAll(".widget-box").forEach((el) => el.classList.toggle("selected", el.dataset.wid === id));
+  renderInspector();
+}
+
+// ---- Left Dock (Click to Toggle Widget ON/OFF!) ----
+function renderLeftDock() {
+  const container = $("leftDockContent");
+  container.innerHTML = "";
+
+  if (state.leftTab === "widgets") {
+    const cats = ["catSpeed", "catNav", "catDynamics", "catGraphs", "catBroadcast"];
+    for (const catKey of cats) {
+      const lbl = document.createElement("div");
+      lbl.className = "section-label";
+      lbl.textContent = t(state.lang, catKey);
+      container.appendChild(lbl);
+
+      const grid = document.createElement("div");
+      grid.className = "widget-grid";
+      for (const item of WIDGET_CATALOG.filter((c) => c.cat === catKey)) {
+        const existing = state.widgets.filter((w) => w.type === item.type);
+        const isActive = existing.length > 0;
+        const btn = document.createElement("button");
+        btn.className = `widget-tile${isActive ? " on-stage" : ""}`;
+        const name = state.lang === "ca" ? item.name_ca : item.name_en;
+        btn.title = isActive ? "Clica per treure aquest widget" : "Clica per afegir aquest widget";
+        btn.innerHTML = `
+          <div class="wt-head">
+            <span>${item.icon}</span>
+            ${isActive ? `<span class="wt-count">✓</span>` : `<span style="color:var(--text-muted);font-size:13px;">+</span>`}
+          </div>
+          <div class="wt-name">${name}</div>
+        `;
+        btn.onclick = () => {
+          if (isActive) {
+            // Toggle OFF: remove widgets of this type cleanly
+            const removedIds = new Set(existing.map((w) => w.id));
+            state.widgets = state.widgets.filter((w) => w.type !== item.type);
+            if (removedIds.has(state.selectedWidgetId)) state.selectedWidgetId = null;
+            pushHistory();
+            renderWidgetHandles();
+            selectWidget(state.selectedWidgetId);
+            renderLeftDock();
+            drawCurrentHud();
+            showToast(`− ${name}`);
+          } else {
+            const nw = createWidget(item.type);
+            state.widgets.push(nw);
+            pushHistory();
+            renderWidgetHandles();
+            selectWidget(nw.id);
+            renderLeftDock();
+            drawCurrentHud();
+            showToast(`+ ${name}`);
+          }
+        };
+        grid.appendChild(btn);
+      }
+      container.appendChild(grid);
+    }
+    return;
+  }
+
+  if (state.leftTab === "presets") {
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "btn btn-primary";
+    saveBtn.style.width = "100%";
+    saveBtn.style.marginBottom = "10px";
+    saveBtn.textContent = `💾 ${t(state.lang, "savePattern")}`;
+    saveBtn.onclick = saveCurrentPattern;
+    container.appendChild(saveBtn);
+
+    const lbl = document.createElement("div");
+    lbl.className = "section-label";
+    lbl.textContent = t(state.lang, "builtinPresets");
+    container.appendChild(lbl);
+
+    const list = document.createElement("div");
+    list.className = "card-list";
+    for (const p of Object.values(BUILTIN_PRESETS)) {
+      const card = document.createElement("div");
+      card.className = "preset-card";
+      const isSug = state.suggestedPresetId === p.id;
+      card.innerHTML = `
+        <div class="pc-title">
+          <span>${state.lang === "ca" ? p.name_ca : p.name_en}</span>
+          ${isSug ? `<span style="font-size:9.5px;color:#04101f;background:var(--accent);padding:1px 5px;border-radius:99px;">RECOMANAT</span>` : ""}
+        </div>
+        <div class="pc-desc">${state.lang === "ca" ? p.desc_ca : p.desc_en}</div>
+      `;
+      card.onclick = () => applyPreset(p);
+      list.appendChild(card);
+    }
+    container.appendChild(list);
+
+    if (state.customPatterns.length) {
+      const clbl = document.createElement("div");
+      clbl.className = "section-label";
+      clbl.textContent = t(state.lang, "customPatterns");
+      container.appendChild(clbl);
+      const clist = document.createElement("div");
+      clist.className = "card-list";
+      for (const p of state.customPatterns) {
+        const card = document.createElement("div");
+        card.className = "preset-card";
+        card.innerHTML = `<div class="pc-title"><span>⭐ ${p.name}</span><span style="font-size:10px;color:var(--text-muted)">${p.widgets?.length || 0} widgets</span></div>`;
+        card.onclick = () => applyPreset(p);
+        clist.appendChild(card);
+      }
+      container.appendChild(clist);
+    }
+    return;
+  }
+
+  // Moments Tab
+  if (!state.telemetry) {
+    container.innerHTML = `<div style="color:var(--text-muted);padding:12px;">${t(state.lang, "noMoments")}</div>`;
+    return;
+  }
+  const hl = state.telemetry.highlights || { events: [], jumps: [], glitch_zones: [] };
+  const u = UNIT_SYSTEMS[state.global.unitSystem] || UNIT_SYSTEMS.metric;
+
+  const lbl1 = document.createElement("div");
+  lbl1.className = "section-label";
+  lbl1.textContent = "⚡ Rècords i Moments Clau";
+  container.appendChild(lbl1);
+
+  const list = document.createElement("div");
+  list.className = "card-list";
+  const metaMap = {
+    top_speed: { icon: "⚡", title: "Velocitat Màxima", fmt: (e) => `${(e.value * u.speedFactor).toFixed(1)} ${u.speedUnit}` },
+    max_g: { icon: "🔥", title: "Força G Màxima", fmt: (e) => `${e.value.toFixed(2)} G` },
+    steepest_slope: { icon: "⛰️", title: "Pendent Més Fort", fmt: (e) => `${e.value.toFixed(1)}%` },
+    max_lean: { icon: "⛷️", title: "Carving / Inclinació Màx.", fmt: (e) => `${e.value.toFixed(0)}°` },
+    biggest_jump: { icon: "🚀", title: "Salt Més Llarg (Airtime)", fmt: (e) => `${e.value.toFixed(2)}s (${e.landing_g}G)` },
+  };
+  for (const ev of hl.events) {
+    const m = metaMap[ev.type] || { icon: "★", title: ev.type, fmt: (e) => String(e.value) };
+    const card = document.createElement("div");
+    card.className = `moment-card type-${ev.type}`;
+    card.innerHTML = `
+      <div class="moment-head"><span>${m.icon} ${m.title}</span><span class="moment-val">${m.fmt(ev)}</span></div>
+      <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">t = ${formatTimeMMSS(ev.t, true)}</div>
+      <div class="moment-actions">
+        <button class="btn btn-sm" data-act="jump">▶ ${t(state.lang, "jumpTo")}</button>
+        <button class="btn btn-sm" data-act="trim">✂️ ${t(state.lang, "frameClip")}</button>
+      </div>
+    `;
+    card.querySelector('[data-act="jump"]').onclick = () => seekTo(ev.t);
+    card.querySelector('[data-act="trim"]').onclick = () => {
+      const dur = state.videoMeta?.duration_s || state.telemetry.duration_s || 60;
+      state.trimStart = Math.max(0, ev.t - 5);
+      state.trimEnd = Math.min(dur, ev.t + 5);
+      seekTo(state.trimStart);
+      renderTimeline(timelineCanvas, state);
+      showToast(`Retallat: ${formatTimeMMSS(state.trimStart)} – ${formatTimeMMSS(state.trimEnd)}`);
+    };
+    list.appendChild(card);
+  }
+  container.appendChild(list);
+
+  if (hl.jumps?.length) {
+    const jLbl = document.createElement("div");
+    jLbl.className = "section-label";
+    jLbl.textContent = `🚀 Salts Detectats (${hl.jumps.length})`;
+    container.appendChild(jLbl);
+    const jList = document.createElement("div");
+    jList.className = "card-list";
+    hl.jumps.forEach((j, idx) => {
+      const card = document.createElement("div");
+      card.className = "moment-card type-jump";
+      card.innerHTML = `
+        <div class="moment-head"><span>Salt #${idx + 1}</span><span class="moment-val">${j.airtime_s.toFixed(2)}s · ${j.landing_g.toFixed(1)}G</span></div>
+        <div class="moment-actions">
+          <button class="btn btn-sm" data-act="jump">▶ ${formatTimeMMSS(j.t_start, true)}</button>
+          <button class="btn btn-sm" data-act="trim">✂️ ±4s</button>
+        </div>
+      `;
+      card.querySelector('[data-act="jump"]').onclick = () => seekTo(Math.max(0, j.t_start - 0.5));
+      card.querySelector('[data-act="trim"]').onclick = () => {
+        const dur = state.videoMeta?.duration_s || 60;
+        state.trimStart = Math.max(0, j.t_start - 3.5);
+        state.trimEnd = Math.min(dur, j.t_end + 3.5);
+        seekTo(state.trimStart);
+        renderTimeline(timelineCanvas, state);
+      };
+      jList.appendChild(card);
+    });
+    container.appendChild(jList);
+  }
+
+  if (hl.glitch_zones?.length) {
+    const gLbl = document.createElement("div");
+    gLbl.className = "section-label";
+    gLbl.textContent = `⚠️ Zones GPS Reparades (${hl.glitch_zones.length})`;
+    container.appendChild(gLbl);
+    const gList = document.createElement("div");
+    gList.className = "card-list";
+    hl.glitch_zones.slice(0, 8).forEach((gz) => {
+      const card = document.createElement("div");
+      card.className = "moment-card type-glitch";
+      card.innerHTML = `
+        <div class="moment-head"><span>Glitch GPS interpolat</span><span class="moment-val">${(gz.t_end - gz.t_start).toFixed(1)}s</span></div>
+        <div class="moment-actions">
+          <button class="btn btn-sm" data-act="jump">▶ ${formatTimeMMSS(gz.t_start)}–${formatTimeMMSS(gz.t_end)}</button>
+          <button class="btn btn-sm" data-act="lab">🛰️ Diff Lab</button>
+        </div>
+      `;
+      card.querySelector('[data-act="jump"]').onclick = () => seekTo(gz.t_start);
+      card.querySelector('[data-act="lab"]').onclick = openGpsDiffLab;
+      gList.appendChild(card);
+    });
+    container.appendChild(gList);
+  }
+}
+
+// ---- Inspector Builder Helpers ----
+function renderBoolRow(id, label, checked, tip = "") {
+  return `<div class="prop-row-inline">
+    <label style="display:flex;align-items:center;gap:6px;cursor:pointer;min-width:0;">
+      <input type="checkbox" id="${id}" ${checked ? "checked" : ""} />
+      <span style="overflow:hidden;text-overflow:ellipsis;">${label}</span>
+    </label>
+    ${tip ? `<span class="help-tip" title="${tip}">?</span>` : ""}
+  </div>`;
+}
+
+function renderRangeRow(id, label, val, min, max, step, displayVal, resetKey = "", tip = "") {
+  return `<div class="prop-row">
+    <div class="prop-label">
+      <span style="display:inline-flex;align-items:center;gap:5px;">${label}${tip ? `<span class="help-tip" title="${tip}">?</span>` : ""}</span>
+      <span class="val"><span id="${id}_val">${displayVal}</span>${resetKey ? `<button class="btn-reset-mini" data-reset="${resetKey}" title="Tornar al valor per defecte">↺</button>` : ""}</span>
+    </div>
+    <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}" />
+  </div>`;
+}
+
+// ---- Right Contextual Inspector (Global + ALL 20 Widgets!) ----
+function renderInspector() {
+  const el = $("inspectorContent");
+  const w = state.widgets.find((item) => item.id === state.selectedWidgetId);
+
+  if (!w) {
+    const st = state.telemetry?.stats;
+    const dg = state.telemetry?.diagnostics;
+    const u = UNIT_SYSTEMS[state.global.unitSystem] || UNIT_SYSTEMS.metric;
+
+    el.innerHTML = `
+      ${st ? `
+      <div class="stats-mini">
+        <div class="stat-box"><div class="sb-k">Vel. Màx</div><div class="sb-v">${(st.max_speed_kmh * u.speedFactor).toFixed(1)} ${u.speedUnit}</div></div>
+        <div class="stat-box"><div class="sb-k">Desnivell ↓</div><div class="sb-v">${Math.round(st.alt_drop_m * u.altFactor)} ${u.altUnit}</div></div>
+        <div class="stat-box"><div class="sb-k">Distància</div><div class="sb-v">${formatDistance(st.total_dist_m, state.global.unitSystem)}</div></div>
+        <div class="stat-box"><div class="sb-k">Força G Màx</div><div class="sb-v">${st.max_g.toFixed(2)} G</div></div>
+      </div>` : ""}
+
+      <div class="prop-group">
+        <div class="prop-row">
+          <label class="prop-label">${t(state.lang, "units")}</label>
+          <select id="inpUnits">
+            <option value="metric" ${state.global.unitSystem === "metric" ? "selected" : ""}>${t(state.lang, "unitMetric")}</option>
+            <option value="imperial" ${state.global.unitSystem === "imperial" ? "selected" : ""}>${t(state.lang, "unitImperial")}</option>
+            <option value="nautical" ${state.global.unitSystem === "nautical" ? "selected" : ""}>${t(state.lang, "unitNautical")}</option>
+          </select>
+        </div>
+        ${renderRangeRow("inpTimeSync", t(state.lang, "timeSync"), state.global.timeSyncMs, -3000, 3000, 50, `${state.global.timeSyncMs} ms`, "g:timeSyncMs", "Desplaça la telemetria endavant o enrere si notes un petit retard respecte la imatge.")}
+        ${renderRangeRow("inpSnowBoost", t(state.lang, "snowBoost"), state.global.snowBoost, 0, 1, 0.05, `${Math.round(state.global.snowBoost * 100)}%`, "g:snowBoost", "Augmenta la foscor de les targetes i afegeix un contorn fosc al text perquè es llegeixi perfecte sobre neu brillant.")}
+        ${renderRangeRow("inpGlobalOp", t(state.lang, "globalOpacity"), state.global.opacity, 0.2, 1, 0.05, `${Math.round(state.global.opacity * 100)}%`, "g:opacity", "Transparència general de tots els widgets.")}
+      </div>
+
+      <div class="section-label">
+        <span>${t(state.lang, "gpsRepairTitle")}</span>
+        <button id="btnResetAllTech" class="btn-reset-mini" title="Restablir tots els filtres GPS als valors recomanats">↺ Per defecte</button>
+      </div>
+      <div class="prop-group">
+        ${dg ? `<div style="font-size:11px;margin-bottom:8px;color:var(--text-muted);line-height:1.45;">
+          Font: <b style="color:var(--accent)">${state.telemetry.gps_source}</b> · ${state.telemetry.camera_model}<br/>
+          Salut GPS: <b style="color:var(--text)">${dg.health_pct}%</b> (${dg.valid_gps_points}/${dg.raw_gps_points}) · Reparats: <b>${dg.repaired_points}</b><br/>
+          DOP: <b>${dg.dop_min ?? "-"} – ${dg.dop_max ?? "-"}</b> · Teleports GPS: <b>${dg.jump_spike_count}</b>${dg.raw_max_jump_m > 25 ? ` (màx ${Math.round(dg.raw_max_jump_m)}m)` : ""}
+        </div>` : ""}
+        <div class="prop-row">
+          <div class="prop-label">
+            <span style="display:inline-flex;align-items:center;gap:5px;">${t(state.lang, "minFix")}<span class="help-tip" title="3D exigeix senyal de 4+ satèl·lits (lat, lon i altitud fiables). 2D només dona posició plana.">?</span></span>
+            <span class="val">${state.filters.min_fix}D <button class="btn-reset-mini" data-reset="f:min_fix">↺</button></span>
+          </div>
+          <select id="inpMinFix">
+            <option value="0" ${state.filters.min_fix === 0 ? "selected" : ""}>0 (Tots)</option>
+            <option value="2" ${state.filters.min_fix === 2 ? "selected" : ""}>2 (2D + 3D)</option>
+            <option value="3" ${state.filters.min_fix === 3 ? "selected" : ""}>3 (Només 3D recomanat)</option>
+          </select>
+        </div>
+        ${renderRangeRow("inpMaxDop", t(state.lang, "maxDop"), state.filters.max_dop, 2, 25, 0.5, state.filters.max_dop, "f:max_dop", "Dilution of Precision: com més baix, més precís. Recomanat: 6.0 (valors >10 solen ser errors de rebot en muntanya).")}
+        ${renderRangeRow("inpSmoothGps", t(state.lang, "smoothGps"), state.filters.smooth_gps, 1, 21, 2, state.filters.smooth_gps, "f:smooth_gps", "Finestra de mitjana mòbil per eliminar vibracions del GPS. Recomanat: 5.")}
+        ${renderRangeRow("inpSmoothImu", t(state.lang, "smoothImu"), state.filters.smooth_imu, 1, 21, 2, state.filters.smooth_imu, "f:smooth_imu", "Suavitzat de l'acceleròmetre (forces G) i inclinació (GRAV). Recomanat: 5.")}
+        ${renderBoolRow("inpRepair", t(state.lang, "repairSpikes"), Boolean(state.filters.repair), "Interpola suaument els trams corruptes o amb DOP alt en lloc de deixar salts.")}
+        <button id="btnOpenLabFromInsp" class="btn btn-sm" style="width:100%;margin-top:8px;">🛰️ ${t(state.lang, "openDiffLab")}</button>
+      </div>
+
+      ${state.videoMeta ? `
+      <div class="prop-group" style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);line-height:1.5;">
+        ${state.videoMeta.width}×${state.videoMeta.height} @ ${state.videoMeta.fps}fps<br/>
+        ${(state.videoMeta.video_codec || "VIDEO").toUpperCase()}${state.videoMeta.bitrate_mbps ? ` · ${state.videoMeta.bitrate_mbps} Mbps` : ""}${state.videoMeta.size_bytes ? ` · ${(state.videoMeta.size_bytes / 1048576).toFixed(0)} MB` : ""}<br/>
+        Streams: ${(state.telemetry?.streams_found || []).join(", ")}
+      </div>` : ""}
+    `;
+
+    $("inpUnits").onchange = (e) => { state.global.unitSystem = e.target.value; drawCurrentHud(); renderInspector(); renderLeftDock(); };
+    $("inpTimeSync").oninput = (e) => { state.global.timeSyncMs = Number(e.target.value); $("inpTimeSync_val").textContent = `${state.global.timeSyncMs} ms`; drawCurrentHud(); };
+    $("inpSnowBoost").oninput = (e) => { state.global.snowBoost = Number(e.target.value); $("inpSnowBoost_val").textContent = `${Math.round(state.global.snowBoost * 100)}%`; drawCurrentHud(); };
+    $("inpGlobalOp").oninput = (e) => { state.global.opacity = Number(e.target.value); $("inpGlobalOp_val").textContent = `${Math.round(state.global.opacity * 100)}%`; drawCurrentHud(); };
+
+    const onFilterChange = debounce(() => reloadTelemetryWithFilters(), 140);
+    $("inpMinFix").onchange = (e) => { state.filters.min_fix = Number(e.target.value); reloadTelemetryWithFilters(); };
+    $("inpMaxDop").oninput = (e) => { state.filters.max_dop = Number(e.target.value); $("inpMaxDop_val").textContent = state.filters.max_dop; onFilterChange(); };
+    $("inpSmoothGps").oninput = (e) => { state.filters.smooth_gps = Number(e.target.value); $("inpSmoothGps_val").textContent = state.filters.smooth_gps; onFilterChange(); };
+    $("inpSmoothImu").oninput = (e) => { state.filters.smooth_imu = Number(e.target.value); $("inpSmoothImu_val").textContent = state.filters.smooth_imu; onFilterChange(); };
+    $("inpRepair").onchange = (e) => { state.filters.repair = e.target.checked ? 1 : 0; reloadTelemetryWithFilters(); };
+    $("btnOpenLabFromInsp").onclick = openGpsDiffLab;
+
+    $("btnResetAllTech").onclick = () => {
+      state.filters = { ...DEFAULT_FILTERS };
+      reloadTelemetryWithFilters();
+      showToast("Filtres GPS restablerts als valors recomanats");
+    };
+
+    el.querySelectorAll("[data-reset]").forEach((btn) => {
+      btn.onclick = () => {
+        const [scope, key] = btn.dataset.reset.split(":");
+        if (scope === "g") {
+          state.global[key] = DEFAULT_GLOBAL[key];
+          renderInspector();
+          drawCurrentHud();
+        } else if (scope === "f") {
+          state.filters[key] = DEFAULT_FILTERS[key];
+          reloadTelemetryWithFilters();
+        }
+        showToast("Valor restablert per defecte");
+      };
+    });
+    return;
+  }
+
+  // ---- SELECTED WIDGET INSPECTOR (ALL 20 WIDGETS!) ----
+  const cat = getCatalogItem(w.type);
+  const wName = state.lang === "ca" ? (cat?.name_ca || w.type) : (cat?.name_en || w.type);
+  const p = w.props || (w.props = {});
+  const theme = THEMES[state.themeId] || THEMES["redbull-alpine"];
+
+  // Build widget-specific Basic & Advanced controls cleanly (Golden Rule: simple upfront, extra inside collapsible <details>)
+  let basicHtml = "";
+  let advHtml = "";
+
+  switch (w.type) {
+    case "speed_arc":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Estil Arc</label>
+          <select id="wpStyle"><option value="segmented" ${p.style !== "smooth" ? "selected" : ""}>Segmentat F1</option><option value="smooth" ${p.style === "smooth" ? "selected" : ""}>Arc Suau Gradient</option></select>
+        </div>
+        ${renderBoolRow("wpShowPeak", "Mostrar marcador de vel. màxima", p.showPeak !== false)}`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Escala Màx. (0 = automàtica)</label><input type="number" id="wpMaxScale" min="0" max="400" step="10" value="${p.maxScale || 0}" /></div>
+        ${renderRangeRow("wpRedline", "Zona vermella (%)", p.redlinePct ?? 82, 55, 95, 5, `${p.redlinePct ?? 82}%`)}
+        ${renderBoolRow("wpShowTicks", "Mostrar números d'escala", p.showTicks !== false)}`;
+      break;
+
+    case "speed_bar":
+      basicHtml = `
+        ${renderRangeRow("wpSegments", "Nombre de barres LED", p.segments || 26, 10, 40, 2, p.segments || 26)}
+        ${renderBoolRow("wpShowMax", "Mostrar velocitat màxima", p.showMax !== false)}`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Escala Màx. (0 = auto)</label><input type="number" id="wpMaxScale" min="0" max="400" step="10" value="${p.maxScale || 0}" /></div>
+        ${renderBoolRow("wpSkew", "Barres inclinades estil esportiu", p.skewBars !== false)}`;
+      break;
+
+    case "speed_digital":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Etiqueta</label><input type="text" id="wpLabel" value="${esc(p.label || "SPEED")}" /></div>
+        <div class="prop-row"><label class="prop-label">Decimals</label>
+          <select id="wpDecimals"><option value="0" ${p.decimals === 0 ? "selected" : ""}>0 (92)</option><option value="1" ${p.decimals !== 0 ? "selected" : ""}>1 (92.5)</option></select>
+        </div>`;
+      advHtml = `
+        ${renderBoolRow("wpShowPeakAvg", "Mostrar MAX / AVG", p.showPeakAvg !== false)}
+        ${renderBoolRow("wpShowDelta", "Fletxa d'acceleració ▲/▼", p.showDeltaArrow !== false)}`;
+      break;
+
+    case "gps_minimap":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Estil de Mapa (sense API key)</label>
+          <select id="wpMapStyle">
+            <option value="satellite" ${p.mapStyle === "satellite" ? "selected" : ""}>🛰️ Satèl·lit (Esri)</option>
+            <option value="topo" ${p.mapStyle === "topo" ? "selected" : ""}>⛰️ Topogràfic (Esri Topo)</option>
+            <option value="opentopo" ${p.mapStyle === "opentopo" ? "selected" : ""}>🏔️ Corbes muntanya (OpenTopo)</option>
+            <option value="dark" ${p.mapStyle === "dark" ? "selected" : ""}>🌑 Fosc (Esri Dark Gray)</option>
+            <option value="light" ${p.mapStyle === "light" || p.mapStyle === "voyager" ? "selected" : ""}>☀️ Clar (Esri Light Gray)</option>
+            <option value="osm" ${p.mapStyle === "osm" ? "selected" : ""}>🛣️ Carrers (OpenStreetMap)</option>
+            <option value="none" ${p.mapStyle === "none" ? "selected" : ""}>✨ Vector Transparent</option>
+          </select>
+        </div>
+        <div class="prop-grid-2">
+          <div class="prop-row"><label class="prop-label">Color Traça</label>
+            <select id="wpColorBy"><option value="speed" ${p.colorBy === "speed" ? "selected" : ""}>Velocitat</option><option value="altitude" ${p.colorBy === "altitude" ? "selected" : ""}>Altitud</option><option value="solid" ${p.colorBy === "solid" ? "selected" : ""}>Fix</option></select>
+          </div>
+          <div class="prop-row"><label class="prop-label">Forma</label>
+            <select id="wpShape"><option value="rounded" ${p.shape !== "circle" ? "selected" : ""}>Rectangle</option><option value="circle" ${p.shape === "circle" ? "selected" : ""}>Circular</option></select>
+          </div>
+        </div>`;
+      advHtml = `
+        ${renderRangeRow("wpLineWidth", "Gruix de la traça", p.lineWidth ?? 3.5, 1.5, 7, 0.5, `${p.lineWidth ?? 3.5}px`)}
+        ${renderBoolRow("wpStartEnd", "Punts d'inici (verd) i final (vermell)", p.showStartEnd !== false)}
+        ${renderBoolRow("wpShowNorth", "Indicador Nord (N)", p.showNorth !== false)}`;
+      break;
+
+    case "elevation_profile":
+      basicHtml = `
+        ${renderBoolRow("wpColorGrade", "Acolorir corba segons pendent", p.colorByGrade !== false)}
+        ${renderBoolRow("wpShowMinMax", "Mostrar rang mínim–màxim", p.showMinMax !== false)}`;
+      advHtml = `
+        ${renderRangeRow("wpFillOp", "Opacitat del farcit", p.fillOpacity ?? 0.36, 0.05, 0.75, 0.05, `${Math.round((p.fillOpacity ?? 0.36) * 100)}%`)}
+        ${renderBoolRow("wpShowGrid", "Mostrar línies de quadrícula", p.showGrid !== false)}`;
+      break;
+
+    case "altimeter":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Visualització</label>
+          <select id="wpAltVar"><option value="tape" ${p.variant !== "dial" ? "selected" : ""}>Cinta vertical d'aviació</option><option value="dial" ${p.variant === "dial" ? "selected" : ""}>Dial circular clàssic</option></select>
+        </div>
+        <div class="prop-row"><label class="prop-label">Referència d'altitud</label>
+          <select id="wpAltRef"><option value="asl" ${p.reference !== "agl" ? "selected" : ""}>Sobre el nivell del mar (ASL)</option><option value="agl" ${p.reference === "agl" ? "selected" : ""}>Relativa a l'inici del clip (Δ)</option></select>
+        </div>`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Salt entre marques</label>
+          <select id="wpAltStep"><option value="20" ${p.stepUnit === 20 ? "selected" : ""}>Cada 20</option><option value="50" ${(p.stepUnit || 50) === 50 ? "selected" : ""}>Cada 50</option><option value="100" ${p.stepUnit === 100 ? "selected" : ""}>Cada 100</option></select>
+        </div>`;
+      break;
+
+    case "vsi_gauge":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Unitat Velocitat Vertical</label>
+          <select id="wpVsiUnit"><option value="ms" ${p.unitMode !== "mh" ? "selected" : ""}>m/s (Esquí / Parapent)</option><option value="mh" ${p.unitMode === "mh" ? "selected" : ""}>m/h VAM (Ciclisme / Muntanya)</option></select>
+        </div>`;
+      advHtml = renderRangeRow("wpMaxVsi", "Rang màxim barra", p.maxVsi || 15, 5, 35, 1, `${p.maxVsi || 15}`);
+      break;
+
+    case "odometer":
+      basicHtml = `
+        ${renderBoolRow("wpOdDist", "Mostrar Distància", p.showDist !== false)}
+        ${renderBoolRow("wpOdDrop", "Mostrar Desnivell (Δ ALT)", p.showDeltaAlt !== false)}
+        ${renderBoolRow("wpOdAlt", "Mostrar Altitud actual", p.showAlt !== false)}`;
+      break;
+
+    case "compass_tape":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Camp visual (FOV)</label>
+          <select id="wpFov"><option value="90" ${p.fovDegrees === 90 ? "selected" : ""}>90° (Precís)</option><option value="120" ${(p.fovDegrees || 120) === 120 ? "selected" : ""}>120° (Estàndard)</option><option value="180" ${p.fovDegrees === 180 ? "selected" : ""}>180° (Ampli)</option></select>
+        </div>`;
+      advHtml = `
+        ${renderBoolRow("wpShowDeg", "Mostrar graus numèrics", p.showDegrees !== false)}
+        ${renderBoolRow("wpShowCard", "Mostrar punts cardinals (N/E/S/W)", p.showCardinals !== false)}`;
+      break;
+
+    case "gforce_ball":
+      basicHtml = renderRangeRow("wpMaxG", "Escala Màxima G", p.maxG || 2.0, 1, 4, 0.5, `${p.maxG || 2.0} G`);
+      advHtml = `
+        ${renderRangeRow("wpTrail", "Estela de moviment", p.trailSec ?? 1.2, 0, 3, 0.2, `${(p.trailSec ?? 1.2).toFixed(1)} s`)}
+        ${renderBoolRow("wpShowPeak", "Mostrar rècord MAX G", p.showPeak !== false)}
+        ${renderBoolRow("wpCross", "Mostrar creu central", p.showCrosshair !== false)}`;
+      break;
+
+    case "gforce_bars":
+      basicHtml = `
+        ${renderRangeRow("wpMaxG", "Escala Màxima G", p.maxG || 2.0, 1, 4, 0.5, `${p.maxG || 2.0} G`)}
+        ${renderBoolRow("wpShowVert", "Afegir barra Vertical (salts/impactes)", Boolean(p.showVertical))}`;
+      advHtml = renderBoolRow("wpShowNum", "Mostrar valors numèrics G", p.showNumeric !== false);
+      break;
+
+    case "lean_horizon":
+      basicHtml = `
+        <div class="prop-row">
+          <div class="prop-label"><span>Calibratge 0° (muntatge càmera)</span><span class="val">${(p.zeroOffsetDeg || 0).toFixed(1)}°</span></div>
+          <div class="prop-grid-2">
+            <button id="btnZeroLean" class="btn btn-sm">⚖️ Calibrar 0° ara</button>
+            <button id="btnResetLean" class="btn btn-sm">↺ 0° natiu</button>
+          </div>
+        </div>`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Angle màxim arc</label>
+          <select id="wpMaxAngle"><option value="45" ${p.maxAngle === 45 ? "selected" : ""}>±45°</option><option value="60" ${(p.maxAngle || 60) === 60 ? "selected" : ""}>±60°</option><option value="90" ${p.maxAngle === 90 ? "selected" : ""}>±90°</option></select>
+        </div>
+        ${renderBoolRow("wpPeakAng", "Mostrar màxims esquerra/dreta (L/R)", p.showPeakAngles !== false)}`;
+      break;
+
+    case "slope_ramp":
+      basicHtml = `
+        ${renderBoolRow("wpSkiDot", "Punt de dificultat de pista (esquí)", p.skiDifficultyDot !== false)}
+        ${renderBoolRow("wpSlopeDeg", "Mostrar graus (°)", p.showDegrees !== false)}`;
+      advHtml = renderBoolRow("wpSlopeLbl", "Mostrar etiqueta color pista (VERDA/BLAVA/VERMELLA/NEGRA)", Boolean(p.showLabel));
+      break;
+
+    case "sparkline_hud":
+      basicHtml = `
+        <div class="prop-grid-2">
+          <div class="prop-row"><label class="prop-label">Canal 1</label>
+            <select id="wpCh1"><option value="speed" ${p.channel1 === "speed" ? "selected" : ""}>Velocitat</option><option value="alt" ${p.channel1 === "alt" ? "selected" : ""}>Altitud</option><option value="g" ${p.channel1 === "g" ? "selected" : ""}>Força G</option><option value="slope" ${p.channel1 === "slope" ? "selected" : ""}>Pendent</option></select>
+          </div>
+          <div class="prop-row"><label class="prop-label">Canal 2</label>
+            <select id="wpCh2"><option value="none" ${p.channel2 === "none" ? "selected" : ""}>Cap</option><option value="g" ${(p.channel2 || "g") === "g" ? "selected" : ""}>Força G</option><option value="speed" ${p.channel2 === "speed" ? "selected" : ""}>Velocitat</option><option value="alt" ${p.channel2 === "alt" ? "selected" : ""}>Altitud</option><option value="slope" ${p.channel2 === "slope" ? "selected" : ""}>Pendent</option></select>
+          </div>
+        </div>`;
+      advHtml = `
+        ${renderRangeRow("wpWinSec", "Finestra temporal", p.windowSec || 15, 5, 30, 5, `${p.windowSec || 15} s`)}
+        ${renderBoolRow("wpShowGrid", "Mostrar quadrícula", p.showGrid !== false)}`;
+      break;
+
+    case "jump_airtime":
+      basicHtml = `
+        ${renderBoolRow("wpAutoHide", "Amagar automàticament si no hi ha salt", Boolean(p.autoHideWhenIdle))}
+        ${renderBoolRow("wpLandG", "Mostrar força G d'aterratge", p.showLandingG !== false)}`;
+      advHtml = renderRangeRow("wpHoldSec", "Durada avís després d'aterrar", p.holdSec ?? 4, 1, 8, 0.5, `${p.holdSec ?? 4} s`);
+      break;
+
+    case "moment_callout":
+      basicHtml = `
+        ${renderBoolRow("wpEvSpd", "Avisar Velocitat Màxima", p.showTopSpeed !== false)}
+        ${renderBoolRow("wpEvG", "Avisar Força G Màxima", p.showMaxG !== false)}
+        ${renderBoolRow("wpEvJump", "Avisar Salt Més Llarg", p.showJump !== false)}
+        ${renderBoolRow("wpEvSlope", "Avisar Pendent / Carving Màx.", p.showSlope !== false)}`;
+      advHtml = renderRangeRow("wpEvDur", "Durada en pantalla", p.durationSec ?? 3.0, 1.5, 6, 0.5, `${p.durationSec ?? 3.0} s`);
+      break;
+
+    case "camera_meta":
+      basicHtml = `
+        <div class="prop-grid-2">
+          ${renderBoolRow("wpCmModel", "Model GoPro", p.showModel !== false)}
+          ${renderBoolRow("wpCmIso", "ISO", p.showIso !== false)}
+          ${renderBoolRow("wpCmShut", "Obturador", p.showShutter !== false)}
+          ${renderBoolRow("wpCmTemp", "Temp. °C", p.showTemp !== false)}
+          ${renderBoolRow("wpCmGps", "Senyal GPS", p.showGps !== false)}
+          ${renderBoolRow("wpCmScene", "Escena (SNOW)", p.showScene !== false)}
+        </div>`;
+      break;
+
+    case "time_stopwatch":
+      basicHtml = `
+        <div style="font-size:10.5px;color:var(--accent);background:var(--accent-dim);padding:5px 7px;border-radius:5px;margin-bottom:7px;">
+          🛰️ El rellotge utilitza l'hora exacta UTC del GPS9 en temps real (+ zona horària).
+        </div>
+        <div class="prop-row"><label class="prop-label">Mode</label>
+          <select id="wpSwMode">
+            <option value="both" ${(p.mode || "both") === "both" ? "selected" : ""}>Rellotge GPS + Cronòmetre</option>
+            <option value="stopwatch" ${p.mode === "stopwatch" ? "selected" : ""}>Només Cronòmetre</option>
+            <option value="clock" ${p.mode === "clock" ? "selected" : ""}>Només Rellotge GPS</option>
+          </select>
+        </div>
+        ${renderBoolRow("wpUseTrim", "Cronòmetre sincronitzat amb Retall (In/Out)", p.useTrim !== false)}
+        ${p.useTrim === false ? `
+          <div class="prop-grid-2">
+            <div class="prop-row">
+              <label class="prop-label">Inici (seg)</label>
+              <div style="display:flex;gap:3px;">
+                <input type="number" id="wpSwStart" step="0.1" min="0" value="${Number(p.startSec || 0).toFixed(1)}" />
+                <button id="btnSwStartNow" class="btn btn-sm" title="Posar el temps actual del vídeo">📍</button>
+              </div>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label">Final (0=fi)</label>
+              <div style="display:flex;gap:3px;">
+                <input type="number" id="wpSwStop" step="0.1" min="0" value="${Number(p.stopSec || 0).toFixed(1)}" />
+                <button id="btnSwStopNow" class="btn btn-sm" title="Posar el temps actual del vídeo">📍</button>
+              </div>
+            </div>
+          </div>` : ""}`;
+      advHtml = `
+        ${renderRangeRow("wpTz", "Zona horària (UTC offset)", p.tzOffsetHours ?? 2, -12, 14, 1, `UTC${(p.tzOffsetHours ?? 2) >= 0 ? "+" : ""}${p.tzOffsetHours ?? 2}`)}
+        ${renderBoolRow("wpSwDate", "Mostrar data (AAAA-MM-DD)", p.showDate !== false)}
+        ${renderBoolRow("wpSwMs", "Mostrar centèsimes (.00)", p.showMs !== false)}`;
+      break;
+
+    case "lower_third":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Títol</label><input type="text" id="wpTitle" value="${esc(p.title || "GOTELEM STUDIO")}" /></div>
+        <div class="prop-row"><label class="prop-label">Subtítol</label><input type="text" id="wpSubtitle" value="${esc(p.subtitle || "LIVE TELEMETRY")}" /></div>`;
+      advHtml = `
+        <div class="prop-grid-2">
+          ${renderBoolRow("wpLtSpd", "Velocitat", p.showSpeed !== false)}
+          ${renderBoolRow("wpLtAlt", "Altitud", p.showAlt !== false)}
+          ${renderBoolRow("wpLtSlp", "Pendent", p.showSlope !== false)}
+          ${renderBoolRow("wpLtG", "Força G", p.showG !== false)}
+          ${renderBoolRow("wpLtDist", "Distància", p.showDist !== false)}
+          ${renderBoolRow("wpLtTime", "Temps", p.showTime !== false)}
+        </div>`;
+      break;
+
+    case "title_badge":
+      basicHtml = `
+        <div class="prop-row"><label class="prop-label">Títol</label><input type="text" id="wpTitle" value="${esc(p.title || "BOÍ TAÜLL")}" /></div>
+        <div class="prop-row"><label class="prop-label">Subtítol</label><input type="text" id="wpSubtitle" value="${esc(p.subtitle || "GOPRO HERO 11 BLACK")}" /></div>
+        ${renderBoolRow("wpLiveCoords", "Mostrar coordenades GPS en viu", p.showLiveCoords !== false)}`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Alineació</label>
+          <select id="wpAlign"><option value="left" ${(p.align || "left") === "left" ? "selected" : ""}>Esquerra</option><option value="center" ${p.align === "center" ? "selected" : ""}>Centrat</option><option value="right" ${p.align === "right" ? "selected" : ""}>Dreta</option></select>
+        </div>`;
+      break;
+  }
+
+  el.innerHTML = `
+    <div class="prop-group">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+        <span style="font-weight:800;font-size:12.5px;">${cat?.icon || ""} ${wName}</span>
+        <button id="btnResetWidget" class="btn-reset-mini" title="Restablir estil i mida d'aquest widget">↺ Per defecte</button>
+      </div>
+      <div class="prop-grid-2">
+        <div class="prop-row"><label class="prop-label">X (%)</label><input type="number" id="wpX" step="0.5" value="${(w.x * 100).toFixed(1)}" /></div>
+        <div class="prop-row"><label class="prop-label">Y (%)</label><input type="number" id="wpY" step="0.5" value="${(w.y * 100).toFixed(1)}" /></div>
+        <div class="prop-row"><label class="prop-label">Ample (%)</label><input type="number" id="wpW" step="0.5" min="5" max="100" value="${(w.w * 100).toFixed(1)}" /></div>
+        <div class="prop-row"><label class="prop-label">Alt (%)</label><input type="number" id="wpH" step="0.5" min="3" max="100" value="${(w.h * 100).toFixed(1)}" /></div>
+      </div>
+    </div>
+
+    <div class="prop-group">
+      ${basicHtml}
+      <details class="adv-details">
+        <summary>Opcions avançades i estil</summary>
+        ${advHtml}
+        <div class="prop-row">
+          <label class="prop-label">Estil de Fons</label>
+          <select id="wpBackdrop">
+            <option value="card" ${(p.backdrop || "card") === "card" ? "selected" : ""}>Targeta Fosca</option>
+            <option value="compact" ${p.backdrop === "compact" ? "selected" : ""}>Compacte Suau</option>
+            <option value="floating" ${p.backdrop === "floating" ? "selected" : ""}>Flotant (Sense caixa)</option>
+          </select>
+        </div>
+        ${renderRangeRow("wpOpacity", "Opacitat widget", w.opacity ?? 1, 0.15, 1, 0.05, `${Math.round((w.opacity ?? 1) * 100)}%`)}
+        <div class="prop-row-inline">
+          <span class="prop-label">Color d'Accent</span>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="color" id="wpAccent" value="${p.accentColor || theme.accent}" />
+            <button id="btnResetAccent" class="btn btn-sm">Tema</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="prop-group" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+      <button id="btnWFront" class="btn btn-sm">⬆ ${t(state.lang, "bringFront")}</button>
+      <button id="btnWBack" class="btn btn-sm">⬇ ${t(state.lang, "sendBack")}</button>
+      <button id="btnWDup" class="btn btn-sm">⧉ ${t(state.lang, "duplicateWidget")}</button>
+      <button id="btnWDel" class="btn btn-danger btn-sm">🗑 ${t(state.lang, "deleteWidget")}</button>
+    </div>
+  `;
+
+  // Wire common & widget-specific handlers
+  const syncBox = () => { renderWidgetHandles(); drawCurrentHud(); };
+  const bindProp = (id, key, parse = (v) => v, rerenderInsp = false) => {
+    const node = $(id);
+    if (!node) return;
+    const isCheck = node.type === "checkbox";
+    const ev = (node.type === "range" || node.type === "text") ? "oninput" : "onchange";
+    node[ev] = (e) => {
+      const val = isCheck ? e.target.checked : parse(e.target.value);
+      p[key] = val;
+      const valSpan = $(`${id}_val`);
+      if (valSpan) valSpan.textContent = formatRangeLabel(id, val);
+      drawCurrentHud();
+      if (rerenderInsp) renderInspector();
+    };
+  };
+
+  $("wpX").onchange = (e) => { w.x = Math.max(-0.05, Math.min(1 - w.w, Number(e.target.value) / 100)); pushHistory(); syncBox(); };
+  $("wpY").onchange = (e) => { w.y = Math.max(-0.05, Math.min(1 - w.h, Number(e.target.value) / 100)); pushHistory(); syncBox(); };
+  $("wpW").onchange = (e) => { w.w = Math.max(0.05, Math.min(1, Number(e.target.value) / 100)); if (w.x + w.w > 1) w.x = Math.max(0, 1 - w.w); pushHistory(); syncBox(); renderInspector(); };
+  $("wpH").onchange = (e) => { w.h = Math.max(0.03, Math.min(1, Number(e.target.value) / 100)); if (w.y + w.h > 1) w.y = Math.max(0, 1 - w.h); pushHistory(); syncBox(); renderInspector(); };
+  $("wpBackdrop").onchange = (e) => { p.backdrop = e.target.value; pushHistory(); drawCurrentHud(); };
+  $("wpOpacity").oninput = (e) => { w.opacity = Number(e.target.value); $("wpOpacity_val").textContent = `${Math.round(w.opacity * 100)}%`; drawCurrentHud(); };
+  $("wpAccent").oninput = (e) => { p.accentColor = e.target.value; drawCurrentHud(); };
+  $("btnResetAccent").onclick = () => { delete p.accentColor; pushHistory(); renderInspector(); drawCurrentHud(); };
+  $("btnResetWidget").onclick = () => {
+    w.w = cat?.defW || 0.2; w.h = cat?.defH || 0.16; w.opacity = 1.0;
+    w.props = { ...(cat?.defProps || {}) };
+    pushHistory(); renderWidgetHandles(); renderInspector(); drawCurrentHud();
+    showToast("Widget restablert per defecte");
+  };
+
+  bindProp("wpStyle", "style");
+  bindProp("wpShowPeak", "showPeak");
+  bindProp("wpMaxScale", "maxScale", Number);
+  bindProp("wpRedline", "redlinePct", Number);
+  bindProp("wpShowTicks", "showTicks");
+  bindProp("wpSegments", "segments", Number);
+  bindProp("wpShowMax", "showMax");
+  bindProp("wpSkew", "skewBars");
+  bindProp("wpLabel", "label");
+  bindProp("wpDecimals", "decimals", Number);
+  bindProp("wpShowPeakAvg", "showPeakAvg");
+  bindProp("wpShowDelta", "showDeltaArrow");
+  bindProp("wpMapStyle", "mapStyle");
+  bindProp("wpColorBy", "colorBy");
+  bindProp("wpShape", "shape");
+  bindProp("wpLineWidth", "lineWidth", Number);
+  bindProp("wpStartEnd", "showStartEnd");
+  bindProp("wpShowNorth", "showNorth");
+  bindProp("wpColorGrade", "colorByGrade");
+  bindProp("wpShowMinMax", "showMinMax");
+  bindProp("wpFillOp", "fillOpacity", Number);
+  bindProp("wpShowGrid", "showGrid");
+  bindProp("wpAltVar", "variant");
+  bindProp("wpAltRef", "reference");
+  bindProp("wpAltStep", "stepUnit", Number);
+  bindProp("wpVsiUnit", "unitMode");
+  bindProp("wpMaxVsi", "maxVsi", Number);
+  bindProp("wpOdDist", "showDist");
+  bindProp("wpOdDrop", "showDeltaAlt");
+  bindProp("wpOdAlt", "showAlt");
+  bindProp("wpFov", "fovDegrees", Number);
+  bindProp("wpShowDeg", "showDegrees");
+  bindProp("wpShowCard", "showCardinals");
+  bindProp("wpMaxG", "maxG", Number);
+  bindProp("wpTrail", "trailSec", Number);
+  bindProp("wpCross", "showCrosshair");
+  bindProp("wpShowVert", "showVertical");
+  bindProp("wpShowNum", "showNumeric");
+  bindProp("wpMaxAngle", "maxAngle", Number);
+  bindProp("wpPeakAng", "showPeakAngles");
+  bindProp("wpSkiDot", "skiDifficultyDot");
+  bindProp("wpSlopeDeg", "showDegrees");
+  bindProp("wpSlopeLbl", "showLabel");
+  bindProp("wpCh1", "channel1");
+  bindProp("wpCh2", "channel2");
+  bindProp("wpWinSec", "windowSec", Number);
+  bindProp("wpAutoHide", "autoHideWhenIdle");
+  bindProp("wpLandG", "showLandingG");
+  bindProp("wpHoldSec", "holdSec", Number);
+  bindProp("wpEvSpd", "showTopSpeed");
+  bindProp("wpEvG", "showMaxG");
+  bindProp("wpEvJump", "showJump");
+  bindProp("wpEvSlope", "showSlope");
+  bindProp("wpEvDur", "durationSec", Number);
+  bindProp("wpCmModel", "showModel");
+  bindProp("wpCmIso", "showIso");
+  bindProp("wpCmShut", "showShutter");
+  bindProp("wpCmTemp", "showTemp");
+  bindProp("wpCmGps", "showGps");
+  bindProp("wpCmScene", "showScene");
+  bindProp("wpSwMode", "mode");
+  bindProp("wpUseTrim", "useTrim", Boolean, true);
+  bindProp("wpSwStart", "startSec", Number);
+  bindProp("wpSwStop", "stopSec", Number);
+  bindProp("wpTz", "tzOffsetHours", Number);
+  bindProp("wpSwDate", "showDate");
+  bindProp("wpSwMs", "showMs");
+  bindProp("wpTitle", "title");
+  bindProp("wpSubtitle", "subtitle");
+  bindProp("wpLiveCoords", "showLiveCoords");
+  bindProp("wpAlign", "align");
+  bindProp("wpLtSpd", "showSpeed");
+  bindProp("wpLtAlt", "showAlt");
+  bindProp("wpLtSlp", "showSlope");
+  bindProp("wpLtG", "showG");
+  bindProp("wpLtDist", "showDist");
+  bindProp("wpLtTime", "showTime");
+
+  if ($("btnSwStartNow")) $("btnSwStartNow").onclick = () => {
+    p.startSec = +state.currentTime.toFixed(2);
+    pushHistory(); renderInspector(); drawCurrentHud();
+    showToast(`Cronòmetre inicia a ${formatTimeMMSS(p.startSec, true)}`);
+  };
+  if ($("btnSwStopNow")) $("btnSwStopNow").onclick = () => {
+    p.stopSec = +state.currentTime.toFixed(2);
+    pushHistory(); renderInspector(); drawCurrentHud();
+    showToast(`Cronòmetre para a ${formatTimeMMSS(p.stopSec, true)}`);
+  };
+  if ($("btnZeroLean")) $("btnZeroLean").onclick = () => {
+    const smp = sampleTelemetryAt(state.telemetry, state.currentTime + state.global.timeSyncMs / 1000);
+    if (smp) { p.zeroOffsetDeg = smp.roll; pushHistory(); renderInspector(); drawCurrentHud(); showToast(`Horitzó calibrat a 0°`); }
+  };
+  if ($("btnResetLean")) $("btnResetLean").onclick = () => {
+    p.zeroOffsetDeg = 0; pushHistory(); renderInspector(); drawCurrentHud(); showToast("Calibratge restablert a 0°");
+  };
+
+  $("btnWFront").onclick = () => { const i = state.widgets.indexOf(w); if (i >= 0) { state.widgets.push(state.widgets.splice(i, 1)[0]); pushHistory(); syncBox(); } };
+  $("btnWBack").onclick = () => { const i = state.widgets.indexOf(w); if (i >= 0) { state.widgets.unshift(state.widgets.splice(i, 1)[0]); pushHistory(); syncBox(); } };
+  $("btnWDup").onclick = () => {
+    const copy = createWidget(w.type, { ...w, x: Math.min(0.9, w.x + 0.025), y: Math.min(0.9, w.y + 0.025), props: { ...w.props } });
+    state.widgets.push(copy); pushHistory(); renderWidgetHandles(); selectWidget(copy.id); renderLeftDock(); drawCurrentHud();
+  };
+  $("btnWDel").onclick = () => deleteSelectedWidget();
+}
+
+function formatRangeLabel(id, val) {
+  if (id === "wpRedline") return `${val}%`;
+  if (id === "wpLineWidth") return `${val}px`;
+  if (id === "wpFillOp") return `${Math.round(val * 100)}%`;
+  if (id === "wpMaxG") return `${val} G`;
+  if (id === "wpTrail") return `${Number(val).toFixed(1)} s`;
+  if (id === "wpWinSec" || id === "wpHoldSec" || id === "wpEvDur") return `${val} s`;
+  if (id === "wpTz") return `UTC${val >= 0 ? "+" : ""}${val}`;
+  return String(val);
+}
+
+function esc(s) { return String(s || "").replace(/"/g, "&quot;"); }
+
+function deleteSelectedWidget() {
+  if (!state.selectedWidgetId) return;
+  state.widgets = state.widgets.filter((w) => w.id !== state.selectedWidgetId);
+  state.selectedWidgetId = null;
+  pushHistory(); renderWidgetHandles(); selectWidget(null); renderLeftDock(); drawCurrentHud();
+}
+
+// ---- Telemetry Reload (Local Server OR Browser Mode) ----
+function buildFilterQuery() {
+  const f = state.filters;
+  return new URLSearchParams({
+    path: state.currentVideoPath || "",
+    min_fix: String(f.min_fix), max_dop: String(f.max_dop),
+    max_speed: String(f.max_speed), max_jump: String(f.max_jump),
+    smooth_gps: String(f.smooth_gps), smooth_imu: String(f.smooth_imu),
+    repair: String(f.repair),
+  }).toString();
+}
+
+async function reloadTelemetryWithFilters() {
+  if (state.webMode) {
+    if (!state.browserRawGpmf) return;
+    state.telemetry = processTelemetryBrowser(state.browserRawGpmf, state.filters);
+  } else {
+    if (!state.currentVideoPath) return;
+    const resp = await fetch(`/api/telemetry?${buildFilterQuery()}`);
+    const data = await resp.json();
+    if (data.error) { showToast(`Error GPS: ${data.error}`); return; }
+    state.telemetry = data;
+  }
+  updateGpsHealthBadge();
+  renderInspector();
+  renderLeftDock();
+  drawCurrentHud();
+  renderTimeline(timelineCanvas, state);
+  if ($("gpsLabModal").classList.contains("open")) refreshGpsLabUI();
+}
+
+function updateGpsHealthBadge() {
+  const pill = $("btnGpsHealth");
+  const txt = $("gpsHealthText");
+  const dg = state.telemetry?.diagnostics;
+  pill.className = "gps-pill";
+  if (!dg) { txt.textContent = "GPS --"; return; }
+  pill.classList.add(dg.status);
+  if (dg.status === "excellent") txt.textContent = `GPS ${dg.health_pct}%`;
+  else if (dg.status === "minor_glitches") txt.textContent = `GPS ${dg.health_pct}% (${dg.repaired_points})`;
+  else if (dg.status === "corrupted_repaired") txt.textContent = `GPS ${dg.health_pct}% · ${dg.repaired_points} rep.`;
+  else txt.textContent = "Sense GPS";
+}
+
+// ---- Proxy Management (Local Server Mode) ----
+let proxyPollTimer = null;
+function updateProxyButton() {
+  const btn = $("btnProxyAction");
+  if (state.webMode || !state.videoMeta) { btn.style.display = "none"; return; }
+  btn.style.display = "inline-flex";
+  const st = state.proxyStatus;
+  if (state.videoMeta.lrv_path && !state.useProxy) {
+    btn.textContent = "⚡ Usar LRV";
+    btn.onclick = () => switchVideoSource("lrv");
+    return;
+  }
+  if (st.status === "building") {
+    btn.textContent = `⏳ Proxy ${st.progress}%`;
+    btn.disabled = true;
+    return;
+  }
+  btn.disabled = false;
+  if (st.status === "ready") {
+    if (state.useProxy) {
+      btn.textContent = "⚡ Proxy Actiu";
+      btn.classList.add("active");
+      btn.onclick = () => switchVideoSource("original");
+    } else {
+      btn.textContent = "⚡ Usar Proxy";
+      btn.classList.remove("active");
+      btn.onclick = () => switchVideoSource("proxy");
+    }
+  } else {
+    btn.classList.remove("active");
+    btn.textContent = "⚡ Proxy GPU";
+    btn.onclick = startProxyBuild;
+  }
+}
+
+async function startProxyBuild() {
+  if (!state.currentVideoPath || state.webMode) return;
+  const resp = await fetch("/api/proxy/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: state.currentVideoPath }),
+  });
+  state.proxyStatus = await resp.json();
+  updateProxyButton();
+  clearInterval(proxyPollTimer);
+  proxyPollTimer = setInterval(async () => {
+    const r = await fetch(`/api/proxy/status?path=${encodeURIComponent(state.currentVideoPath)}`);
+    state.proxyStatus = await r.json();
+    updateProxyButton();
+    if (state.proxyStatus.status === "ready") {
+      clearInterval(proxyPollTimer);
+      switchVideoSource("proxy");
+      showToast("Proxy GPU llest!");
+    } else if (state.proxyStatus.status === "error") {
+      clearInterval(proxyPollTimer);
+      showToast("Error generant proxy");
+    }
+  }, 900);
+}
+
+function switchVideoSource(mode) {
+  const curT = videoEl.currentTime || 0;
+  const wasPlaying = !videoEl.paused;
+  state.useProxy = mode !== "original";
+  videoEl.src = `/api/video?path=${encodeURIComponent(state.currentVideoPath)}&mode=${mode}`;
+  videoEl.addEventListener("loadedmetadata", () => {
+    videoEl.currentTime = curT;
+    if (wasPlaying) videoEl.play().catch(() => {});
+  }, { once: true });
+  updateProxyButton();
+}
+
+// ---- Load Local Server Video OR Browser MP4 File ----
+async function loadVideo(filepath) {
+  if (!filepath) return;
+  clearInterval(proxyPollTimer);
+  state.currentVideoPath = filepath;
+  showToast("Extraient telemetria GPMF...");
+
+  const [probeResp, telemResp] = await Promise.all([
+    fetch(`/api/probe?path=${encodeURIComponent(filepath)}`),
+    fetch(`/api/telemetry?${buildFilterQuery()}`),
+  ]);
+  const probe = await probeResp.json();
+  const telem = await telemResp.json();
+
+  state.videoMeta = probe;
+  state.telemetry = telem.error ? null : telem;
+  state.proxyStatus = probe.proxy || { status: "none", progress: 0 };
+  state.trimStart = 0;
+  state.trimEnd = probe.duration_s || telem?.duration_s || 0;
+  state.currentTime = 0;
+
+  if (state.proxyStatus.status === "ready") {
+    state.useProxy = true;
+    videoEl.src = `/api/video?path=${encodeURIComponent(filepath)}&mode=proxy`;
+  } else if (probe.lrv_path) {
+    state.useProxy = true;
+    videoEl.src = `/api/video?path=${encodeURIComponent(filepath)}&mode=lrv`;
+  } else {
+    state.useProxy = false;
+    videoEl.src = `/api/video?path=${encodeURIComponent(filepath)}&mode=original`;
+  }
+
+  finishVideoSetup(telem);
+}
+
+async function loadBrowserMp4File(file) {
+  stopDemoPlayback();
+  showToast(`Analitzant ${file.name} directament al navegador...`);
+  try {
+    const raw = await extractGpmfFromBrowserFile(file);
+    state.browserRawGpmf = raw;
+    state.browserVideoName = file.name;
+    if (state.browserVideoUrl) URL.revokeObjectURL(state.browserVideoUrl);
+    state.browserVideoUrl = URL.createObjectURL(file);
+    videoEl.src = state.browserVideoUrl;
+    await new Promise((res) => {
+      videoEl.addEventListener("loadedmetadata", res, { once: true });
+      setTimeout(res, 2500);
+    });
+    const telem = processTelemetryBrowser(raw, state.filters);
+    state.telemetry = telem;
+    state.videoMeta = {
+      filename: file.name,
+      width: videoEl.videoWidth || 1920,
+      height: videoEl.videoHeight || 1080,
+      duration_s: videoEl.duration || raw.duration_s || 60,
+      fps: 30,
+      video_codec: "LOCAL MP4",
+      size_bytes: file.size,
+    };
+    state.trimStart = 0;
+    state.trimEnd = state.videoMeta.duration_s;
+    state.currentTime = 0;
+    populateVideoDropdown([{ path: "local", name: file.name, size_mb: (file.size / 1048576).toFixed(1) }], "local");
+    finishVideoSetup(telem);
+  } catch (err) {
+    showToast(`Error llegint MP4: ${err.message}`);
+  }
+}
+
+function loadDemoSession() {
+  const raw = createDemoTelemetryRaw();
+  state.browserRawGpmf = raw;
+  state.browserVideoUrl = null;
+  state.browserVideoName = "Demo_Pyrenees_Hero11.MP4";
+  const telem = processTelemetryBrowser(raw, state.filters);
+  state.telemetry = telem;
+  state.videoMeta = { filename: "Demo Pirineus (Hero 11)", width: 1440, height: 1260, duration_s: 60, fps: 30, video_codec: "DEMO 8:7" };
+  state.trimStart = 0;
+  state.trimEnd = 60;
+  state.currentTime = 24.5;
+  populateVideoDropdown([{ path: "demo", name: "Demo Pirineus 8:7 (Sense vídeo privat)", size_mb: "0" }], "demo");
+  finishVideoSetup(telem);
+}
+
+function finishVideoSetup(telem) {
+  updateProxyButton();
+  updateGpsHealthBadge();
+  const sug = telem?.suggested_preset;
+  state.suggestedPresetId = sug || null;
+  if (!state.widgets.length && sug && BUILTIN_PRESETS[sug]) {
+    applyPreset(BUILTIN_PRESETS[sug], true);
+  } else if (sug && BUILTIN_PRESETS[sug]) {
+    const p = BUILTIN_PRESETS[sug];
+    const st = telem.stats || {};
+    $("smartBannerText").innerHTML = `✨ <b>${telem.top_scene || "ACTION"}</b> (${st.max_speed_kmh} km/h · -${Math.round(st.alt_drop_m)}m · ${st.jump_count || 0} salts) → <b>${p.name_ca}</b>`;
+    $("smartBanner").classList.remove("hidden");
+  }
+  layoutStage();
+  renderLeftDock();
+  renderInspector();
+  updateTimecode();
+  if (telem?.diagnostics?.status === "corrupted_repaired") {
+    showToast(`⚠️ GPS corrupte reparat (${telem.diagnostics.repaired_points} punts)! Obre GPS Lab.`);
+  } else if (telem?.gps_source) {
+    showToast(`✅ ${telem.camera_model} · ${telem.gps_source} (${telem.points.length} punts)`);
+  }
+}
+
+// ---- Playback & Sync ----
+function stopDemoPlayback() {
+  state.demoPlaying = false;
+  cancelAnimationFrame(state.demoTimer);
+}
+
+function togglePlayPause() {
+  if (state.webMode && !state.browserVideoUrl) {
+    if (state.demoPlaying) {
+      stopDemoPlayback();
+    } else {
+      state.demoPlaying = true;
+      let lastTs = performance.now();
+      const step = (now) => {
+        if (!state.demoPlaying) return;
+        const dt = ((now - lastTs) / 1000) * Number($("playbackRate").value || 1);
+        lastTs = now;
+        const end = state.trimEnd || state.videoMeta.duration_s || 60;
+        state.currentTime += dt;
+        if (state.currentTime >= end) state.currentTime = state.trimStart || 0;
+        updateTimecode();
+        drawCurrentHud();
+        renderTimeline(timelineCanvas, state);
+        state.demoTimer = requestAnimationFrame(step);
+      };
+      state.demoTimer = requestAnimationFrame(step);
+    }
+    updateTimecode();
+    return;
+  }
+  if (videoEl.paused) videoEl.play().catch(() => {});
+  else videoEl.pause();
+}
+
+function seekTo(sec) {
+  const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0;
+  const clamped = Math.max(0, Math.min(dur, sec));
+  state.currentTime = clamped;
+  if ((!state.webMode || state.browserVideoUrl) && videoEl.readyState >= 1) {
+    videoEl.currentTime = clamped;
+  }
+  updateTimecode();
+  drawCurrentHud();
+  renderTimeline(timelineCanvas, state);
+}
+
+function updateTimecode() {
+  const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0;
+  $("timecodeDisplay").textContent = `${formatTimeMMSS(state.currentTime, true)} / ${formatTimeMMSS(dur)}`;
+  const isPlaying = (state.webMode && !state.browserVideoUrl) ? state.demoPlaying : !videoEl.paused;
+  $("btnPlayPause").textContent = isPlaying ? "⏸ Pausa" : "▶ Play";
+}
+
+function setupVideoSyncLoop() {
+  const onFrame = (now, meta) => {
+    if (!videoEl.paused && !state.exporting) {
+      state.currentTime = meta?.mediaTime ?? videoEl.currentTime;
+      if (state.trimEnd > state.trimStart + 0.2 && state.currentTime >= state.trimEnd) {
+        videoEl.currentTime = state.trimStart;
+        state.currentTime = state.trimStart;
+      }
+      updateTimecode();
+      drawCurrentHud();
+      renderTimeline(timelineCanvas, state);
+    }
+    if ("requestVideoFrameCallback" in videoEl) videoEl.requestVideoFrameCallback(onFrame);
+  };
+  if ("requestVideoFrameCallback" in videoEl) videoEl.requestVideoFrameCallback(onFrame);
+  else {
+    const raf = () => {
+      if (!videoEl.paused && !state.exporting) { state.currentTime = videoEl.currentTime; updateTimecode(); drawCurrentHud(); renderTimeline(timelineCanvas, state); }
+      requestAnimationFrame(raf);
+    };
+    requestAnimationFrame(raf);
+  }
+  videoEl.addEventListener("seeked", () => { state.currentTime = videoEl.currentTime; updateTimecode(); drawCurrentHud(); renderTimeline(timelineCanvas, state); });
+  videoEl.addEventListener("play", updateTimecode);
+  videoEl.addEventListener("pause", updateTimecode);
+  videoEl.addEventListener("error", () => {
+    if (!state.webMode && !state.useProxy && state.proxyStatus.status === "none") {
+      showToast("Generant Proxy GPU per reproducció fluida...");
+      startProxyBuild();
+    }
+  });
+}
+
+// ---- GPS Repair Lab Modal ----
+function openGpsDiffLab() {
+  if (!state.telemetry) return;
+  $("gpsLabModal").classList.add("open");
+  refreshGpsLabUI();
+}
+
+function refreshGpsLabUI() {
+  const dg = state.telemetry?.diagnostics;
+  if (!dg) return;
+  $("gpsLabSummary").innerHTML = `
+    <div><b>Salut GPS:</b> <span style="color:${dg.health_pct > 90 ? "var(--ok)" : dg.health_pct > 65 ? "var(--warn)" : "var(--hot)"};font-family:var(--font-mono);">${dg.health_pct}%</span> (${dg.valid_gps_points}/${dg.raw_gps_points})</div>
+    <div><b>Reparats:</b> <span style="font-family:var(--font-mono);color:#c77dff">${dg.repaired_points}</span></div>
+    <div><b>Teleports GPS:</b> <span style="font-family:var(--font-mono);color:var(--hot)">${dg.jump_spike_count}</span>${dg.raw_max_jump_m > 25 ? ` (màx ${Math.round(dg.raw_max_jump_m)}m)` : ""}</div>
+    <div><b>Pics Altitud:</b> <span style="font-family:var(--font-mono);color:var(--warn)">${dg.alt_spike_count}</span></div>
+    <div><b>DOP:</b> <span style="font-family:var(--font-mono)">${dg.dop_min ?? "-"} – ${dg.dop_max ?? "-"}</span></div>
+  `;
+  $("labMinFix").value = String(state.filters.min_fix);
+  $("labMaxDop").value = String(state.filters.max_dop);
+  $("labMaxJump").value = String(state.filters.max_jump);
+  $("labSmoothGps").value = String(state.filters.smooth_gps);
+  $("labValFix").textContent = `${state.filters.min_fix}D`;
+  $("labValDop").textContent = String(state.filters.max_dop);
+  $("labValJump").textContent = `${state.filters.max_jump} m`;
+  $("labValSmooth").textContent = String(state.filters.smooth_gps);
+  requestAnimationFrame(() => renderGpsDiffLab($("diffMapCanvas"), $("diffAltCanvas"), state.telemetry));
+}
+
+// ---- Export Video (GPU FFmpeg in Local Mode | Browser Canvas WebM in Static Web Mode) ----
+function openExportModal() {
+  if (!state.videoMeta) return;
+  if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
+  const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
+  const enc = state.webMode ? "Navegador WebM (per 4K NVENC executa start_gotelem.bat local)" : (state.serverInfo?.encoder?.label || "FFmpeg");
+  $("expSummaryInfo").textContent = `Tram: ${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+  $("exportProgressBox").style.display = "none";
+  $("exportDoneBox").style.display = "none";
+  $("btnStartExport").disabled = false;
+  $("btnCancelExport").style.display = "none";
+  $("exportModal").classList.add("open");
+}
+
+async function runBrowserWebmExport() {
+  // Pure client-side Canvas MediaRecorder export for GitHub Pages static web!
+  state.exporting = true;
+  state.exportCancelled = false;
+  stopDemoPlayback();
+  videoEl.pause();
+  $("btnStartExport").disabled = true;
+  $("btnCancelExport").style.display = "inline-flex";
+  $("exportProgressBox").style.display = "block";
+  $("exportDoneBox").style.display = "none";
+
+  try {
+    await prewarmMapTiles(state.widgets, state.telemetry);
+    const outW = 1280, outH = Math.round((1280 * state.videoMeta.height) / state.videoMeta.width);
+    const canvas = document.createElement("canvas");
+    canvas.width = outW; canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+
+    const stream = canvas.captureStream(30);
+    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm";
+    const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
+    const chunks = [];
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const stopped = new Promise((res) => { recorder.onstop = res; });
+    recorder.start();
+
+    const tStart = state.trimStart || 0;
+    const tEnd = state.trimEnd || state.videoMeta.duration_s || 10;
+    const dur = Math.max(0.5, tEnd - tStart);
+
+    if (state.browserVideoUrl) {
+      videoEl.currentTime = tStart;
+      await new Promise((r) => videoEl.addEventListener("seeked", r, { once: true }));
+      videoEl.play();
+      await new Promise((resolve) => {
+        const loop = () => {
+          if (state.exportCancelled || videoEl.currentTime >= tEnd || videoEl.ended) { videoEl.pause(); resolve(); return; }
+          ctx.drawImage(videoEl, 0, 0, outW, outH);
+          const hudC = document.createElement("canvas");
+          hudC.width = outW; hudC.height = outH;
+          renderHudFrame(hudC.getContext("2d"), outW, outH, state, videoEl.currentTime);
+          ctx.drawImage(hudC, 0, 0);
+          const pct = Math.min(99, Math.round(((videoEl.currentTime - tStart) / dur) * 100));
+          $("expPctText").textContent = `${pct}%`;
+          $("expProgressFill").style.width = `${pct}%`;
+          $("expStatusText").textContent = "Gravant composició WebM al navegador...";
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      });
+    } else {
+      // Demo mode fast 5s preview clip
+      const demoDur = Math.min(dur, 8);
+      const frames = Math.round(demoDur * 25);
+      for (let i = 0; i < frames; i++) {
+        if (state.exportCancelled) break;
+        const ft = tStart + i / 25;
+        drawDemoBackdrop(outW, outH, ft);
+        ctx.drawImage(demoBgCanvas, 0, 0, outW, outH);
+        const hudC = document.createElement("canvas");
+        hudC.width = outW; hudC.height = outH;
+        renderHudFrame(hudC.getContext("2d"), outW, outH, state, ft);
+        ctx.drawImage(hudC, 0, 0);
+        const pct = Math.round(((i + 1) / frames) * 100);
+        $("expPctText").textContent = `${pct}%`;
+        $("expProgressFill").style.width = `${pct}%`;
+        $("expStatusText").textContent = "Generant clip Demo WebM...";
+        await new Promise((r) => setTimeout(r, 38));
+      }
+    }
+
+    recorder.stop();
+    await stopped;
+    if (!state.exportCancelled) {
+      const blob = new Blob(chunks, { type: "video/webm" });
+      const url = URL.createObjectURL(blob);
+      const fname = `${state.browserVideoName.replace(/\.[^.]+$/, "")}_gotelem.webm`;
+      $("expPctText").textContent = "100%";
+      $("expProgressFill").style.width = "100%";
+      $("expStatusText").textContent = "Vídeo WebM generat al navegador!";
+      $("exportDoneBox").style.display = "block";
+      $("expDonePath").textContent = `${fname} (${(blob.size / 1048576).toFixed(1)} MB)`;
+      $("expDownloadLink").href = url;
+      $("expDownloadLink").download = fname;
+      $("btnOpenExportsFolder").style.display = "none";
+    }
+  } finally {
+    state.exporting = false;
+    $("btnStartExport").disabled = false;
+    $("btnCancelExport").style.display = "none";
+  }
+}
+
+async function runVideoExport() {
+  if (state.webMode) { return runBrowserWebmExport(); }
+  if (state.exporting || !state.currentVideoPath) return;
+  state.exporting = true;
+  state.exportCancelled = false;
+  videoEl.pause();
+
+  $("btnStartExport").disabled = true;
+  $("btnCancelExport").style.display = "inline-flex";
+  $("exportProgressBox").style.display = "block";
+  $("exportDoneBox").style.display = "none";
+  $("btnOpenExportsFolder").style.display = "inline-flex";
+  $("expStatusText").textContent = "Carregant tessel·les de mapa i iniciant FFmpeg GPU...";
+  $("expPctText").textContent = "0%";
+  $("expProgressFill").style.width = "0%";
+
+  try {
+    await prewarmMapTiles(state.widgets, state.telemetry);
+    const aspect = $("expAspect").value;
+    const payload = {
+      path: state.currentVideoPath,
+      mode: $("expMode").value,
+      resolution: $("expRes").value,
+      aspect,
+      overlay_fps: Number($("expFps").value),
+      trim_start: state.trimStart || 0,
+      trim_end: state.trimEnd || state.videoMeta.duration_s,
+      mute_audio: $("expMute").checked,
+      quality: $("expQuality").value,
+      codec: $("expCodec").value,
+      frame_codec: "png",
+    };
+    const startResp = await fetch("/api/export/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const session = await startResp.json();
+    if (session.error) throw new Error(session.error);
+    state.activeExportJobId = session.job_id;
+
+    const expCanvas = document.createElement("canvas");
+    expCanvas.width = session.width; expCanvas.height = session.height;
+    const expCtx = expCanvas.getContext("2d");
+
+    const crop = getAspectCropRect(aspect);
+    const remappedWidgets = state.widgets.map((w) => ({
+      ...w,
+      x: (w.x - crop.x) / crop.w,
+      y: (w.y - crop.y) / crop.h,
+      w: w.w / crop.w,
+      h: w.h / crop.h,
+    }));
+    const exportState = { ...state, widgets: remappedWidgets };
+
+    const total = session.total_frames;
+    const fps = session.overlay_fps;
+    const t0 = performance.now();
+
+    for (let i = 0; i < total; i++) {
+      if (state.exportCancelled) {
+        await fetch("/api/export/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
+        $("expStatusText").textContent = "Exportació cancel·lada.";
+        return;
+      }
+      renderHudFrame(expCtx, session.width, session.height, exportState, session.trim_start + i / fps);
+      const blob = await new Promise((res) => expCanvas.toBlob(res, "image/png"));
+      const r = await fetch(`/api/export/frame?job_id=${session.job_id}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
+      if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error(err.error || "Error enviant frame"); }
+      if (i % 3 === 0 || i === total - 1) {
+        const pct = Math.min(99, Math.round(((i + 1) / total) * 100));
+        const elapsed = (performance.now() - t0) / 1000;
+        const speedFps = (i + 1) / Math.max(0.1, elapsed);
+        const eta = Math.max(0, (total - i - 1) / Math.max(0.1, speedFps));
+        $("expPctText").textContent = `${pct}%`;
+        $("expProgressFill").style.width = `${pct}%`;
+        $("expStatusText").textContent = `Renderitzant overlay (${session.width}×${session.height}) · ${session.encoder}`;
+        $("expSubText").textContent = `Frame ${i + 1}/${total} · ${speedFps.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`;
+      }
+    }
+
+    $("expStatusText").textContent = "Finalitzant muxing MP4 amb FFmpeg GPU...";
+    const finResp = await fetch("/api/export/finish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
+    const fin = await finResp.json();
+    if (fin.status !== "done") throw new Error(fin.error || "Error finalitzant vídeo");
+
+    $("expPctText").textContent = "100%";
+    $("expProgressFill").style.width = "100%";
+    $("expStatusText").textContent = `Completat en ${fin.elapsed_s}s!`;
+    $("exportDoneBox").style.display = "block";
+    $("expDonePath").textContent = `${fin.output_path} (${(fin.size_bytes / 1048576).toFixed(1)} MB)`;
+    $("expDownloadLink").href = `/api/exports/download/${encodeURIComponent(fin.output_filename)}`;
+    $("expDownloadLink").download = fin.output_filename;
+    showToast("✅ Vídeo exportat correctament!");
+  } catch (err) {
+    $("expStatusText").textContent = `❌ Error: ${err.message}`;
+    showToast(`Error exportant: ${err.message}`);
+  } finally {
+    state.exporting = false;
+    state.activeExportJobId = null;
+    $("btnStartExport").disabled = false;
+    $("btnCancelExport").style.display = "none";
+  }
+}
+
+async function saveCurrentPattern() {
+  const name = prompt(t(state.lang, "patternNamePrompt"), "El meu estil GoPro");
+  if (!name) return;
+  const pattern = { name, theme: state.themeId, widgets: state.widgets.map(({ type, x, y, w, h, opacity, props }) => ({ type, x, y, w, h, opacity, props })) };
+  if (state.webMode) {
+    state.customPatterns = [...state.customPatterns.filter((p) => p.name !== name), pattern];
+    localStorage.setItem("gotelem_patterns", JSON.stringify(state.customPatterns));
+  } else {
+    const resp = await fetch("/api/patterns", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pattern) });
+    const data = await resp.json();
+    state.customPatterns = data.patterns || [];
+  }
+  renderLeftDock();
+  showToast(`Plantilla "${name}" guardada!`);
+}
+
+function applyLanguage() {
+  $("btnLang").textContent = state.lang.toUpperCase();
+  document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(state.lang, el.dataset.i18n); });
+  renderLeftDock(); renderInspector(); renderWidgetHandles();
+}
+
+function debounce(fn, ms) {
+  let timer = null;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
+}
+
+function bindEvents() {
+  $("videoSelect").onchange = (e) => {
+    if (state.webMode) { if (e.target.value === "demo") loadDemoSession(); }
+    else loadVideo(e.target.value);
+  };
+
+  $("btnBrowseVideo").onclick = async () => {
+    if (state.webMode) { $("browserFileInput").click(); return; }
+    const resp = await fetch("/api/videos/browse", { method: "POST" });
+    const data = await resp.json();
+    if (!data.cancelled && data.path) { populateVideoDropdown(data.videos, data.path); loadVideo(data.path); }
+  };
+
+  $("browserFileInput").onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (f) loadBrowserMp4File(f);
+    e.target.value = "";
+  };
+
+  const themeSel = $("themeSelect");
+  for (const th of Object.values(THEMES)) {
+    const opt = document.createElement("option");
+    opt.value = th.id; opt.textContent = `🎨 ${th.name}`;
+    themeSel.appendChild(opt);
+  }
+  themeSel.value = state.themeId;
+  themeSel.onchange = (e) => { state.themeId = e.target.value; pushHistory(); drawCurrentHud(); renderInspector(); };
+
+  $("safeAreaSelect").onchange = (e) => { state.safeArea = e.target.value; renderSafeAreaGuides(); };
+  $("btnUndo").onclick = undo;
+  $("btnRedo").onclick = redo;
+  $("btnGpsHealth").onclick = openGpsDiffLab;
+
+  // Data Export Dropdown (works in BOTH Local Server & GitHub Pages Web Mode!)
+  const dd = $("dataExportDropdown");
+  $("btnDataExport").onclick = (e) => { e.stopPropagation(); dd.classList.toggle("open"); };
+  window.addEventListener("click", () => dd.classList.remove("open"));
+  dd.querySelectorAll("[data-export-fmt]").forEach((btn) => {
+    btn.onclick = () => {
+      if (!state.telemetry) return;
+      const fmt = btn.dataset.exportFmt;
+      if (state.webMode) {
+        const stem = (state.browserVideoName || "gotelem").replace(/\.[^.]+$/, "");
+        const { blob, ext } = buildDataExportBlob(state.telemetry, fmt, stem);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `${stem}.${ext}`;
+        a.click();
+      } else {
+        window.location.href = `/api/export-data?${buildFilterQuery()}&format=${fmt}`;
+      }
+      showToast(`Descarregant telemetria .${fmt.toUpperCase()}...`);
+    };
+  });
+
+  $("btnLang").onclick = () => { state.lang = state.lang === "ca" ? "en" : "ca"; applyLanguage(); };
+
+  $("btnApplySuggested").onclick = () => {
+    if (state.suggestedPresetId && BUILTIN_PRESETS[state.suggestedPresetId]) applyPreset(BUILTIN_PRESETS[state.suggestedPresetId]);
+    $("smartBanner").classList.add("hidden"); layoutStage();
+  };
+  $("btnCloseBanner").onclick = () => { $("smartBanner").classList.add("hidden"); layoutStage(); };
+
+  document.querySelectorAll(".dock-tab").forEach((tab) => {
+    tab.onclick = () => {
+      state.leftTab = tab.dataset.tab;
+      document.querySelectorAll(".dock-tab").forEach((el) => el.classList.toggle("active", el === tab));
+      renderLeftDock();
+    };
+  });
+
+  $("editorChrome").addEventListener("mousedown", (e) => {
+    if (e.target === $("editorChrome") || e.target === $("widgetHandlesLayer")) selectWidget(null);
+  });
+  $("btnDeselectWidget").onclick = () => selectWidget(null);
+
+  $("btnPlayPause").onclick = togglePlayPause;
+  $("btnStepBack").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime - 1 / (state.videoMeta?.fps || 30)); };
+  $("btnStepFwd").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime + 1 / (state.videoMeta?.fps || 30)); };
+  $("playbackRate").onchange = (e) => { videoEl.playbackRate = Number(e.target.value); };
+
+  $("btnTrimIn").onclick = () => { state.trimStart = Math.min(state.currentTime, (state.trimEnd || 9999) - 0.5); renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast(`Inici retall: ${formatTimeMMSS(state.trimStart, true)}`); };
+  $("btnTrimOut").onclick = () => { state.trimEnd = Math.max(state.currentTime, state.trimStart + 0.5); renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast(`Final retall: ${formatTimeMMSS(state.trimEnd, true)}`); };
+  $("btnTrimReset").onclick = () => { state.trimStart = 0; state.trimEnd = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0; renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast("Retall restablert"); };
+
+  $("btnSnapToggle").onclick = () => { state.snapEnabled = !state.snapEnabled; $("btnSnapToggle").classList.toggle("active", state.snapEnabled); };
+  $("btnCleanToggle").onclick = () => { state.cleanPreview = !state.cleanPreview; $("btnCleanToggle").classList.toggle("active", state.cleanPreview); $("editorChrome").classList.toggle("hidden-chrome", state.cleanPreview); };
+
+  const tlWrap = $("timelineWrap");
+  let scrubbing = false;
+  const scrubAt = (cx) => {
+    const r = timelineCanvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (cx - r.left) / r.width));
+    seekTo(frac * (state.videoMeta?.duration_s || state.telemetry?.duration_s || 0));
+  };
+  tlWrap.addEventListener("mousedown", (e) => { scrubbing = true; scrubAt(e.clientX); });
+  window.addEventListener("mousemove", (e) => { if (scrubbing) scrubAt(e.clientX); });
+  window.addEventListener("mouseup", () => { scrubbing = false; });
+  tlWrap.addEventListener("mousemove", (e) => {
+    const r = timelineCanvas.getBoundingClientRect();
+    const x = e.clientX - r.left;
+    const frac = Math.max(0, Math.min(1, x / r.width));
+    const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0;
+    renderTimeline(timelineCanvas, state, x);
+    if (state.telemetry) {
+      timelineTooltip.textContent = formatHoverTooltip(state.telemetry, frac * dur, state.global.unitSystem);
+      timelineTooltip.style.display = "block";
+      timelineTooltip.style.left = `${Math.min(r.width - 310, Math.max(6, x + 12))}px`;
+    }
+  });
+  tlWrap.addEventListener("mouseleave", () => { timelineTooltip.style.display = "none"; renderTimeline(timelineCanvas, state, null); });
+
+  $("chkLaneSpeed").onchange = (e) => { state.lanes.speed = e.target.checked; renderTimeline(timelineCanvas, state); };
+  $("chkLaneAlt").onchange = (e) => { state.lanes.alt = e.target.checked; renderTimeline(timelineCanvas, state); };
+  $("chkLaneG").onchange = (e) => { state.lanes.g = e.target.checked; renderTimeline(timelineCanvas, state); };
+
+  const onLabFilter = debounce(() => reloadTelemetryWithFilters(), 140);
+  $("labMinFix").onchange = (e) => { state.filters.min_fix = Number(e.target.value); reloadTelemetryWithFilters(); };
+  $("labMaxDop").oninput = (e) => { state.filters.max_dop = Number(e.target.value); $("labValDop").textContent = e.target.value; onLabFilter(); };
+  $("labMaxJump").oninput = (e) => { state.filters.max_jump = Number(e.target.value); $("labValJump").textContent = `${e.target.value} m`; onLabFilter(); };
+  $("labSmoothGps").oninput = (e) => { state.filters.smooth_gps = Number(e.target.value); $("labValSmooth").textContent = e.target.value; onLabFilter(); };
+  $("btnLabReset").onclick = () => { state.filters = { ...DEFAULT_FILTERS }; reloadTelemetryWithFilters(); showToast("Filtres GPS restablerts"); };
+
+  $("btnOpenExport").onclick = openExportModal;
+  $("btnStartExport").onclick = runVideoExport;
+  $("btnCancelExport").onclick = () => { state.exportCancelled = true; };
+  $("btnOpenExportsFolder").onclick = () => fetch("/api/exports/open-folder", { method: "POST" });
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => { btn.onclick = () => $(btn.dataset.closeModal).classList.remove("open"); });
+  window.addEventListener("resize", debounce(layoutStage, 80));
+
+  window.addEventListener("keydown", (e) => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
+    else if (e.key === "k" || e.key === "K") { stopDemoPlayback(); videoEl.pause(); updateTimecode(); }
+    else if (e.key === "l" || e.key === "L") { videoEl.playbackRate = Math.min(2, (videoEl.playbackRate || 1) + 0.5); videoEl.play().catch(() => {}); }
+    else if (e.key === "j" || e.key === "J") { seekTo(state.currentTime - 2); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(state.currentTime - (e.shiftKey ? 1 : 1 / 30)); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(state.currentTime + (e.shiftKey ? 1 : 1 / 30)); }
+    else if (e.key === "i" || e.key === "I") { $("btnTrimIn").click(); }
+    else if (e.key === "o" || e.key === "O") { $("btnTrimOut").click(); }
+    else if (e.key === "g" || e.key === "G") { $("btnSnapToggle").click(); }
+    else if (e.key === "h" || e.key === "H") { $("btnCleanToggle").click(); }
+    else if (e.key === "Delete" || e.key === "Backspace") { if (state.selectedWidgetId) { e.preventDefault(); deleteSelectedWidget(); } }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") { if (state.selectedWidgetId) { e.preventDefault(); $("btnWDup")?.click(); } }
+  });
+}
+
+function populateVideoDropdown(videos, selectedPath = null) {
+  state.videos = videos;
+  const sel = $("videoSelect");
+  sel.innerHTML = "";
+  if (!videos.length) {
+    const opt = document.createElement("option");
+    opt.textContent = t(state.lang, "noVideos");
+    sel.appendChild(opt);
+    return;
+  }
+  for (const v of videos) {
+    const opt = document.createElement("option");
+    opt.value = v.path;
+    opt.textContent = v.size_mb && v.size_mb !== "0" ? `🎥 ${v.name} (${v.size_mb} MB)` : `🎿 ${v.name}`;
+    sel.appendChild(opt);
+  }
+  if (selectedPath) sel.value = selectedPath;
+}
+
+// ---- Boot Studio (Auto-detect Local Python Server vs Static GitHub Pages Web Mode!) ----
+async function init() {
+  bindEvents();
+  setupVideoSyncLoop();
+  setTileLoadedCallback(() => drawCurrentHud());
+
+  let serverOk = false;
+  try {
+    const infoResp = await fetch("/api/info");
+    if (infoResp.ok) {
+      state.serverInfo = await infoResp.json();
+      serverOk = true;
+    }
+  } catch {
+    serverOk = false;
+  }
+
+  if (serverOk) {
+    state.webMode = false;
+    setDirectTileMode(false);
+    const [vidResp, patResp] = await Promise.all([fetch("/api/videos"), fetch("/api/patterns")]);
+    const vidData = await vidResp.json();
+    const patData = await patResp.json();
+    state.customPatterns = patData.patterns || [];
+    populateVideoDropdown(vidData.videos || []);
+    renderLeftDock();
+    renderInspector();
+    if (vidData.videos?.length) await loadVideo(vidData.videos[0].path);
+    else layoutStage();
+  } else {
+    // Standalone Web Mode (GitHub Pages)
+    state.webMode = true;
+    setDirectTileMode(true);
+    try { state.customPatterns = JSON.parse(localStorage.getItem("gotelem_patterns") || "[]"); } catch { state.customPatterns = []; }
+    loadDemoSession();
+  }
+}
+
+init();

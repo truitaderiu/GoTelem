@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ca">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GoTelem Studio — Open Source GoPro Telemetry Overlay</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230099ff'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='%2304101f' font-family='sans-serif' font-weight='900' font-size='16'%3EGT%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <input type="file" id="browserFileInput" accept="video/mp4,video/quicktime,.mp4,.MP4,.mov,.MOV" style="display:none;" />
+  <div class="studio-shell">
+
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-group">
+        <div class="brand">
+          <div class="brand-badge">GT</div>
+          <span>GoTelem</span>
+          <span class="sub">OPEN STUDIO</span>
+        </div>
+
+        <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
+        <button id="btnBrowseVideo" class="btn btn-sm" data-i18n="openVideo">Obrir vídeo...</button>
+
+        <button id="btnProxyAction" class="btn btn-sm" style="display:none;"></button>
+      </div>
+
+      <div class="topbar-group">
+        <select id="themeSelect" title="Tema visual del HUD"></select>
+
+        <select id="safeAreaSelect" title="Guies de retall i zona segura">
+          <option value="off">Guies: Off</option>
+          <option value="16:9">16:9 YouTube</option>
+          <option value="9:16">9:16 Reels / TikTok</option>
+          <option value="4:3">4:3 Clàssic</option>
+          <option value="1:1">1:1 Quadrat</option>
+        </select>
+
+        <button id="btnUndo" class="btn btn-icon btn-sm" title="Desfer (Ctrl+Z)">↶</button>
+        <button id="btnRedo" class="btn btn-icon btn-sm" title="Refer (Ctrl+Y)">↷</button>
+
+        <button id="btnGpsHealth" class="gps-pill" title="Obrir comparador i reparació GPS">
+          <span class="gps-dot"></span>
+          <span id="gpsHealthText">GPS --</span>
+        </button>
+
+        <div class="dropdown" id="dataExportDropdown">
+          <button id="btnDataExport" class="btn btn-sm">⬇ <span data-i18n="exportData">Dades</span> ▾</button>
+          <div class="dropdown-menu">
+            <button class="dropdown-item" data-export-fmt="gpx"><span>GPX Track (Strava / Garmin)</span><span class="ext">.gpx</span></button>
+            <button class="dropdown-item" data-export-fmt="csv"><span>Taula CSV (Excel / Python)</span><span class="ext">.csv</span></button>
+            <button class="dropdown-item" data-export-fmt="json"><span>JSON Complet (Tots els sensors)</span><span class="ext">.json</span></button>
+            <button class="dropdown-item" data-export-fmt="geojson"><span>GeoJSON (Mapbox / GIS)</span><span class="ext">.geojson</span></button>
+            <button class="dropdown-item" data-export-fmt="kml"><span>Google Earth 3D</span><span class="ext">.kml</span></button>
+            <button class="dropdown-item" data-export-fmt="mgjson"><span>Adobe After Effects</span><span class="ext">.mgjson</span></button>
+          </div>
+        </div>
+
+        <button id="btnLang" class="btn btn-sm" title="Canviar idioma">CA</button>
+        <button id="btnOpenExport" class="btn btn-primary btn-sm">🎬 <span data-i18n="exportVideo">Exportar Vídeo</span></button>
+      </div>
+    </header>
+
+    <!-- LEFT DOCK: WIDGETS / PRESETS / MOMENTS -->
+    <aside class="left-dock">
+      <div class="dock-tabs">
+        <button class="dock-tab active" data-tab="widgets" data-i18n="tabWidgets">Widgets</button>
+        <button class="dock-tab" data-tab="presets" data-i18n="tabPresets">Plantilles</button>
+        <button class="dock-tab" data-tab="moments" data-i18n="tabMoments">Moments</button>
+      </div>
+      <div class="dock-scroll" id="leftDockContent"></div>
+    </aside>
+
+    <!-- CENTER STAGE VIEWPORT -->
+    <main class="stage-area" id="stageArea">
+      <div id="smartBanner" class="smart-banner hidden">
+        <span id="smartBannerText"></span>
+        <button id="btnApplySuggested" class="btn btn-primary btn-sm" data-i18n="applyPreset">Aplicar plantilla</button>
+        <button id="btnCloseBanner" class="btn btn-sm btn-icon">✕</button>
+      </div>
+
+      <div class="stage-frame" id="stageFrame">
+        <canvas id="demoBgCanvas" style="position:absolute;inset:0;width:100%;height:100%;display:none;"></canvas>
+        <video id="videoEl" playsinline preload="metadata"></video>
+        <canvas id="hudCanvas"></canvas>
+        <div class="editor-chrome" id="editorChrome">
+          <div class="safe-mask-layer" id="safeMaskLayer"></div>
+          <div id="snapLinesLayer"></div>
+          <div id="widgetHandlesLayer"></div>
+        </div>
+      </div>
+
+      <!-- FLOATING TRANSPORT CONTROLS -->
+      <div class="transport-bar">
+        <button id="btnStepBack" class="btn btn-icon btn-sm" title="Frame anterior (←)">⏮</button>
+        <button id="btnPlayPause" class="btn btn-primary btn-sm" style="min-width:64px;">▶ Play</button>
+        <button id="btnStepFwd" class="btn btn-icon btn-sm" title="Frame següent (→)">⏭</button>
+
+        <select id="playbackRate" style="padding:4px 6px;">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.5">1.5×</option>
+          <option value="2">2×</option>
+        </select>
+
+        <div class="timecode" id="timecodeDisplay">00:00.00 / 00:00</div>
+        <div class="divider-v"></div>
+
+        <button id="btnTrimIn" class="btn btn-sm" title="Marcar inici de retall (I)">[ In</button>
+        <button id="btnTrimOut" class="btn btn-sm" title="Marcar final de retall (O)">Out ]</button>
+        <button id="btnTrimReset" class="btn btn-sm" title="Restablir retall">↺</button>
+
+        <div class="divider-v"></div>
+
+        <button id="btnSnapToggle" class="btn btn-sm active" title="Imant i guies d'alineació (G)">🧲</button>
+        <button id="btnCleanToggle" class="btn btn-sm" title="Amagar marcs d'edició (H)">👁</button>
+      </div>
+    </main>
+
+    <!-- RIGHT DOCK: CONTEXTUAL INSPECTOR -->
+    <aside class="right-dock">
+      <div class="inspector-header">
+        <span id="inspectorTitle" data-i18n="inspectorGlobal">Configuració Global i GPS</span>
+        <button id="btnDeselectWidget" class="btn btn-sm" style="display:none;">Global</button>
+      </div>
+      <div class="dock-scroll" id="inspectorContent"></div>
+    </aside>
+
+    <!-- BOTTOM MULTI-CHANNEL TELEMETRY TIMELINE -->
+    <section class="timeline-dock">
+      <div class="timeline-toolbar">
+        <div class="legend-chips">
+          <label class="legend-chip"><input type="checkbox" id="chkLaneSpeed" checked /><span class="legend-swatch" style="background:#00d2ff"></span>Velocitat</label>
+          <label class="legend-chip"><input type="checkbox" id="chkLaneAlt" checked /><span class="legend-swatch" style="background:#00e676"></span>Altitud</label>
+          <label class="legend-chip"><input type="checkbox" id="chkLaneG" checked /><span class="legend-swatch" style="background:#ff4d6d"></span>Força G</label>
+          <span class="legend-chip" style="cursor:default;"><span class="legend-swatch" style="background:linear-gradient(90deg,#00e676,#ffb300,#ff3b5c)"></span>Salut GPS (DOP)</span>
+        </div>
+        <div style="color:var(--text-muted);font-size:11px;" data-i18n="shortcutsHint">
+          Espai: Play · I/O: Retall · ←/→: Frame · G: Imant · H: Net · Ctrl+Z: Desfer
+        </div>
+      </div>
+      <div class="timeline-canvas-wrap" id="timelineWrap">
+        <canvas id="timelineCanvas"></canvas>
+        <div class="timeline-tooltip" id="timelineTooltip"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- MODAL: GPS REPAIR VISUAL DIFF LAB -->
+  <div class="modal-backdrop" id="gpsLabModal">
+    <div class="modal-card wide">
+      <div class="modal-head">
+        <span>🛰️ Laboratori de Diagnòstic i Reparació GPS (Abans vs Després)</span>
+        <button class="btn btn-sm btn-icon" data-close-modal="gpsLabModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="gpsLabSummary" class="prop-group" style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;"></div>
+
+        <div class="diff-grid">
+          <div class="diff-canvas-box">
+            <canvas id="diffMapCanvas"></canvas>
+            <div class="diff-badge">🗺️ Traça GPS: <span style="color:#ff4d6d">Cru (vermell)</span> vs <span style="color:#00e676">Reparat (verd)</span></div>
+          </div>
+          <div class="diff-canvas-box">
+            <canvas id="diffAltCanvas"></canvas>
+            <div class="diff-badge">⛰️ Perfil d'Altitud: <span style="color:#ff4d6d">Pics cru</span> vs <span style="color:#00d2ff">Reparat</span></div>
+          </div>
+        </div>
+
+        <div class="prop-group" style="margin-top:12px;">
+          <div class="prop-grid-2">
+            <div class="prop-row">
+              <div class="prop-label"><span>Fix GPS mínim</span><span class="val" id="labValFix">3D</span></div>
+              <select id="labMinFix">
+                <option value="0">0 (Tots)</option>
+                <option value="2">2 (2D + 3D)</option>
+                <option value="3" selected>3 (Només 3D recomanat)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <div class="prop-label"><span>DOP màxim</span><span class="val" id="labValDop">6.0</span></div>
+              <input type="range" id="labMaxDop" min="2" max="25" step="0.5" value="6" />
+            </div>
+            <div class="prop-row">
+              <div class="prop-label"><span>Salt màxim permès (m)</span><span class="val" id="labValJump">25 m</span></div>
+              <input type="range" id="labMaxJump" min="5" max="150" step="5" value="25" />
+            </div>
+            <div class="prop-row">
+              <div class="prop-label"><span>Suavitzat GPS (mostres)</span><span class="val" id="labValSmooth">5</span></div>
+              <input type="range" id="labSmoothGps" min="1" max="21" step="2" value="5" />
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnLabReset" class="btn">↺ Restablir per defecte</button>
+        <button class="btn btn-primary" data-close-modal="gpsLabModal">Fet</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: VIDEO EXPORT -->
+  <div class="modal-backdrop" id="exportModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>🎬 <span data-i18n="exportTitle">Exportar Vídeo amb Overlay (GPU FFmpeg)</span></span>
+        <button class="btn btn-sm btn-icon" data-close-modal="exportModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="prop-group">
+          <div class="prop-grid-2">
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportMode">Format de sortida</label>
+              <select id="expMode">
+                <option value="mp4">MP4 Compost (Vídeo + Overlay)</option>
+                <option value="alpha_webm">Només Overlay Transparent (WebM VP9 Alpha)</option>
+                <option value="alpha_mov">Només Overlay Transparent (ProRes 4444 MOV)</option>
+                <option value="chroma_green">Només Overlay Chroma Verd (MP4)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportRes">Resolució</label>
+              <select id="expRes">
+                <option value="1080p" selected>1080p Full HD (Ràpid i nítid)</option>
+                <option value="1440p">1440p 2.5K</option>
+                <option value="4k">4K UHD (3840px)</option>
+                <option value="original">Original del vídeo (3840×3360)</option>
+                <option value="720p">720p Ràpid (Proves)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportAspect">Relació d'aspecte</label>
+              <select id="expAspect">
+                <option value="original">Original (8:7 GoPro)</option>
+                <option value="16:9">16:9 Panoràmic (YouTube)</option>
+                <option value="9:16">9:16 Vertical (Reels / TikTok)</option>
+                <option value="4:3">4:3 Clàssic</option>
+                <option value="1:1">1:1 Quadrat</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportFps">FPS de l'Overlay</label>
+              <select id="expFps">
+                <option value="30" selected>30 fps (Recomanat · sobre vídeo 60fps)</option>
+                <option value="60">60 fps (Màxima fluïdesa)</option>
+                <option value="15">15 fps (Ultra ràpid)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportQuality">Qualitat</label>
+              <select id="expQuality">
+                <option value="ultra">Ultra (CQ 16)</option>
+                <option value="high" selected>Alta (CQ 20)</option>
+                <option value="medium">Mitjana (CQ 25)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label">Còdec Vídeo</label>
+              <select id="expCodec">
+                <option value="h264" selected>H.264 (Màxima compatibilitat)</option>
+                <option value="hevc">H.265 / HEVC (Més compacte)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="prop-row-inline" style="margin-top:8px;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="expMute" />
+              <span data-i18n="muteAudio">Silenciar àudio original</span>
+            </label>
+            <span id="expSummaryInfo" style="font-family:var(--font-mono);font-size:11px;color:var(--accent);"></span>
+          </div>
+        </div>
+
+        <div id="exportProgressBox" class="prop-group" style="display:none;">
+          <div class="prop-label" style="margin-bottom:6px;">
+            <span id="expStatusText">Preparant...</span>
+            <span class="val" id="expPctText">0%</span>
+          </div>
+          <div class="progress-bar-track">
+            <div class="progress-bar-fill" id="expProgressFill"></div>
+          </div>
+          <div id="expSubText" style="margin-top:6px;font-size:11px;color:var(--text-muted);font-family:var(--font-mono);"></div>
+        </div>
+
+        <div id="exportDoneBox" class="prop-group" style="display:none;border-color:rgba(0,230,118,0.45);background:rgba(0,230,118,0.08);">
+          <div style="font-weight:700;color:var(--ok);margin-bottom:6px;">✅ Exportació completada amb èxit!</div>
+          <div id="expDonePath" style="font-family:var(--font-mono);font-size:11px;margin-bottom:10px;word-break:break-all;"></div>
+          <div style="display:flex;gap:8px;">
+            <a id="expDownloadLink" class="btn btn-primary btn-sm" download>⬇ <span data-i18n="downloadFile">Descarregar</span></a>
+            <button id="btnOpenExportsFolder" class="btn btn-sm">📁 <span data-i18n="openExportsFolder">Obrir carpeta exports</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnCancelExport" class="btn btn-danger" style="display:none;" data-i18n="cancelExport">Cancel·lar</button>
+        <button id="btnStartExport" class="btn btn-primary" data-i18n="startExport">Iniciar Exportació</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toastEl"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

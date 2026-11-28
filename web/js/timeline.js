@@ -1,0 +1,348 @@
+// Multi-Channel Telemetry Timeline Canvas & Visual GPS Repair Diff Lab
+
+import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js";
+
+export function renderTimeline(canvas, state, hoverX = null) {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(rect.width * dpr);
+  const H = Math.round(rect.height * dpr);
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const w = rect.width;
+  const h = rect.height;
+
+  ctx.fillStyle = "#0b0e15";
+  ctx.fillRect(0, 0, w, h);
+
+  const telemetry = state.telemetry;
+  const dur = state.videoMeta?.duration_s || telemetry?.duration_s || 1;
+  const pts = telemetry?.points || [];
+  const rulerH = 22;
+  const dopH = 12;
+  const graphTop = rulerH + 4;
+  const graphBot = h - dopH - 6;
+  const graphH = Math.max(20, graphBot - graphTop);
+
+  // 1. Time Ruler Ticks
+  ctx.fillStyle = "#111622";
+  ctx.fillRect(0, 0, w, rulerH);
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.beginPath(); ctx.moveTo(0, rulerH); ctx.lineTo(w, rulerH); ctx.stroke();
+
+  const tickStep = dur > 180 ? 30 : dur > 90 ? 15 : dur > 30 ? 10 : 5;
+  ctx.font = "600 10px 'JetBrains Mono', monospace";
+  ctx.fillStyle = "#7e8ba4";
+  ctx.textBaseline = "middle";
+  for (let s = 0; s <= dur; s += tickStep) {
+    const x = (s / dur) * w;
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.beginPath(); ctx.moveTo(x, rulerH - 6); ctx.lineTo(x, rulerH); ctx.stroke();
+    if (x < w - 38) {
+      ctx.fillText(formatTimeMMSS(s), x + 4, rulerH * 0.5);
+    }
+  }
+
+  if (pts.length > 1) {
+    const step = Math.max(1, Math.floor(pts.length / Math.min(w, 600)));
+
+    // 2. Altitude Lane (Green translucent area)
+    if (state.lanes.alt) {
+      const minA = telemetry.stats?.min_alt_m ?? 0;
+      const spanA = Math.max(5, (telemetry.stats?.max_alt_m ?? 100) - minA);
+      ctx.beginPath();
+      ctx.moveTo(0, graphBot);
+      for (let i = 0; i < pts.length; i += step) {
+        const x = (pts[i].t / dur) * w;
+        const y = graphBot - ((pts[i].alt - minA) / spanA) * (graphH * 0.85);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(w, graphBot);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(0, 230, 118, 0.11)";
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += step) {
+        const x = (pts[i].t / dur) * w;
+        const y = graphBot - ((pts[i].alt - minA) / spanA) * (graphH * 0.85);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "rgba(0, 230, 118, 0.55)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    // 3. Speed Lane (Electric Cyan)
+    if (state.lanes.speed) {
+      const maxS = Math.max(10, telemetry.stats?.max_speed_kmh || 60);
+      ctx.beginPath();
+      ctx.moveTo(0, graphBot);
+      for (let i = 0; i < pts.length; i += step) {
+        const x = (pts[i].t / dur) * w;
+        const y = graphBot - (pts[i].speed_kmh / maxS) * (graphH * 0.92);
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(w, graphBot);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, graphTop, 0, graphBot);
+      grad.addColorStop(0, "rgba(0, 210, 255, 0.28)");
+      grad.addColorStop(1, "rgba(0, 210, 255, 0.02)");
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += step) {
+        const x = (pts[i].t / dur) * w;
+        const y = graphBot - (pts[i].speed_kmh / maxS) * (graphH * 0.92);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "#00d2ff";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // 4. G-Force Lane (Coral spikes)
+    if (state.lanes.g) {
+      const maxG = Math.max(2.5, telemetry.stats?.max_g || 3);
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += step) {
+        const x = (pts[i].t / dur) * w;
+        const y = graphBot - Math.min(1, pts[i].g_total / maxG) * (graphH * 0.72);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = "rgba(255, 77, 109, 0.75)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    // 5. GPS DOP Health Heatmap Ribbon
+    const stripY = h - dopH - 2;
+    for (let i = 0; i < pts.length; i += step) {
+      const p = pts[i];
+      const x0 = (p.t / dur) * w;
+      const nextT = pts[Math.min(pts.length - 1, i + step)].t;
+      const bw = Math.max(2, ((nextT - p.t) / dur) * w + 0.8);
+      if (p.repaired) ctx.fillStyle = "#b53cff";
+      else if (p.fix < 3 || p.dop > 8) ctx.fillStyle = "#ff3b5c";
+      else if (p.dop > 4.5) ctx.fillStyle = "#ffb300";
+      else ctx.fillStyle = "#00e676";
+      ctx.fillRect(x0, stripY, bw, dopH - 2);
+    }
+
+    // 6. Auto-Detected Peak Moment Pins on Ruler
+    const pinColors = {
+      top_speed: "#00d2ff",
+      max_g: "#ff3b5c",
+      steepest_slope: "#ffb300",
+      max_lean: "#ffd600",
+      biggest_jump: "#ffcc00",
+    };
+    const events = telemetry.highlights?.events || [];
+    for (const ev of events) {
+      const x = (ev.t / dur) * w;
+      ctx.fillStyle = pinColors[ev.type] || "#fff";
+      ctx.beginPath();
+      ctx.arc(x, rulerH - 5, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#080a0f";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+
+  // 7. Trim In / Out Brackets + Dimmed Excluded Zones
+  const inX = ((state.trimStart || 0) / dur) * w;
+  const outX = ((state.trimEnd || dur) / dur) * w;
+  ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
+  if (inX > 1) ctx.fillRect(0, rulerH, inX, h - rulerH);
+  if (outX < w - 1) ctx.fillRect(outX, rulerH, w - outX, h - rulerH);
+
+  ctx.strokeStyle = "#ffcc00";
+  ctx.lineWidth = 2;
+  if (state.trimStart > 0.05) {
+    ctx.beginPath(); ctx.moveTo(inX, rulerH); ctx.lineTo(inX, h); ctx.stroke();
+  }
+  if (state.trimEnd < dur - 0.05) {
+    ctx.beginPath(); ctx.moveTo(outX, rulerH); ctx.lineTo(outX, h); ctx.stroke();
+  }
+
+  // 8. Hover Crosshair
+  if (hoverX !== null && hoverX >= 0 && hoverX <= w) {
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hoverX, rulerH); ctx.lineTo(hoverX, h); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 9. Live Playhead
+  const playX = Math.max(0, Math.min(w, ((state.currentTime || 0) / dur) * w));
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(playX, 0); ctx.lineTo(playX, h); ctx.stroke();
+
+  ctx.fillStyle = "#00d2ff";
+  ctx.beginPath();
+  ctx.moveTo(playX - 6, 0);
+  ctx.lineTo(playX + 6, 0);
+  ctx.lineTo(playX, 9);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+export function formatHoverTooltip(telemetry, tSec, unitSystem) {
+  const smp = sampleTelemetryAt(telemetry, tSec);
+  if (!smp) return "";
+  const u = UNIT_SYSTEMS[unitSystem || "metric"] || UNIT_SYSTEMS.metric;
+  const rep = smp.repaired ? " · [REPARAT]" : "";
+  return `${formatTimeMMSS(tSec, true)} | ${(smp.speed_kmh * u.speedFactor).toFixed(1)} ${u.speedUnit} | ${Math.round(smp.alt * u.altFactor)}${u.altUnit} | ${smp.g_total.toFixed(2)}G | DOP ${smp.dop.toFixed(1)}${rep}`;
+}
+
+// ---- GPS Repair Lab: Raw vs Repaired Visual Diff Canvases ----
+
+export function renderGpsDiffLab(mapCanvas, altCanvas, telemetry) {
+  if (!telemetry) return;
+  const raw = telemetry.raw_track || [];
+  const clean = telemetry.points || [];
+  if (!raw.length || !clean.length) return;
+
+  // 1. Track Diff Canvas
+  {
+    const rect = mapCanvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    mapCanvas.width = Math.max(300, Math.round(rect.width * dpr));
+    mapCanvas.height = Math.max(240, Math.round(rect.height * dpr));
+    const ctx = mapCanvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const w = mapCanvas.width / dpr;
+    const h = mapCanvas.height / dpr;
+
+    ctx.fillStyle = "#070a10";
+    ctx.fillRect(0, 0, w, h);
+
+    // Compute bounds encompassing both raw (within reasonable cluster) and clean
+    const lats = [...clean.map((p) => p.lat), ...raw.filter((p) => p.lat !== 0).map((p) => p.lat)];
+    const lons = [...clean.map((p) => p.lon), ...raw.filter((p) => p.lon !== 0).map((p) => p.lon)];
+    const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+    const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+    const cosLat = Math.cos(((minLat + maxLat) * 0.5 * Math.PI) / 180);
+    const spanLon = Math.max(0.0004, (maxLon - minLon) * cosLat);
+    const spanLat = Math.max(0.0004, maxLat - minLat);
+    const pad = 34;
+    const k = Math.min((w - pad * 2) / spanLon, (h - pad * 2) / spanLat);
+    const midLon = (minLon + maxLon) * 0.5;
+    const midLat = (minLat + maxLat) * 0.5;
+    const proj = (lat, lon) => ({
+      x: w / 2 + (lon - midLon) * cosLat * k,
+      y: h / 2 - (lat - midLat) * k,
+    });
+
+    // Subtle grid
+    ctx.strokeStyle = "rgba(255,255,255,0.05)";
+    for (let i = 1; i < 6; i++) {
+      ctx.beginPath(); ctx.moveTo((w * i) / 6, 0); ctx.lineTo((w * i) / 6, h); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, (h * i) / 6); ctx.lineTo(w, (h * i) / 6); ctx.stroke();
+    }
+
+    // Raw GPS track (dashed coral red)
+    ctx.beginPath();
+    raw.forEach((p, i) => {
+      const pt = proj(p.lat, p.lon);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.strokeStyle = "rgba(255, 77, 109, 0.72)";
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([4, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Rejected outlier dots
+    ctx.fillStyle = "#ff3b5c";
+    for (const p of raw) {
+      if (!p.ok) {
+        const pt = proj(p.lat, p.lon);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Repaired Clean Track (solid glowing emerald green)
+    ctx.beginPath();
+    clean.forEach((p, i) => {
+      const pt = proj(p.lat, p.lon);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.strokeStyle = "#00e676";
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+  }
+
+  // 2. Altitude Diff Canvas
+  {
+    const rect = altCanvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    altCanvas.width = Math.max(300, Math.round(rect.width * dpr));
+    altCanvas.height = Math.max(240, Math.round(rect.height * dpr));
+    const ctx = altCanvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const w = altCanvas.width / dpr;
+    const h = altCanvas.height / dpr;
+
+    ctx.fillStyle = "#070a10";
+    ctx.fillRect(0, 0, w, h);
+
+    const dur = telemetry.duration_s || 1;
+    const allAlts = [...raw.map((p) => p.alt), ...clean.map((p) => p.alt)];
+    const minA = Math.min(...allAlts);
+    const maxA = Math.max(...allAlts);
+    const span = Math.max(10, maxA - minA);
+    const padL = 44, padR = 14, padT = 36, padB = 20;
+    const gw = w - padL - padR;
+    const gh = h - padT - padB;
+
+    ctx.font = "600 10px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#7e8ba4";
+    ctx.fillText(`${Math.round(maxA)}m`, 4, padT + 6);
+    ctx.fillText(`${Math.round(minA)}m`, 4, padT + gh);
+
+    // Raw altitude (jagged red)
+    ctx.beginPath();
+    raw.forEach((p, i) => {
+      const x = padL + (p.t / dur) * gw;
+      const y = padT + gh - ((p.alt - minA) / span) * gh;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "rgba(255, 77, 109, 0.72)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Repaired altitude (smooth cyan)
+    ctx.beginPath();
+    clean.forEach((p, i) => {
+      const x = padL + (p.t / dur) * gw;
+      const y = padT + gh - ((p.alt - minA) / span) * gh;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#00d2ff";
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+  }
+}

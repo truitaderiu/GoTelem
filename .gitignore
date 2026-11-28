@@ -1,0 +1,29 @@
+# Private GoPro footage & exported videos (NEVER commit user media!)
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.lrv
+*.LRV
+*.thm
+*.THM
+*.webm
+*.mkv
+*.avi
+(26-04-04) Setmana Santa 26/
+
+# Local runtime caches & exports
+.gotelem_cache/
+exports/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
