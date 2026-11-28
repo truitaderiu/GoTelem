@@ -500,8 +500,8 @@ export async function exportVideoInBrowser({
     if (encoderError) throw encoderError;
 
     // Backpressure: let GPU pipeline stay full without blowing VRAM
-    while (encoder.encodeQueueSize > 16) {
-      if (isCancelled()) return;
+    while (encoder.encodeQueueSize > 12) {
+      if (isCancelled() || encoderError) return;
       await new Promise((r) => setTimeout(r, 2));
     }
 
@@ -619,12 +619,14 @@ export async function exportVideoInBrowser({
           bEnd = Math.max(bEnd, samples[j].offset + samples[j].size);
         }
         const sliceBuf = new Uint8Array(await file.slice(bStart, bEnd).arrayBuffer());
-        for (let k = i; k <= j && !isCancelled() && !decError && outFrameIdx < totalOutFrames; k++) {
+        for (let k = i; k <= j && !isCancelled() && !decError && !encoderError && outFrameIdx < totalOutFrames; k++) {
           const s = samples[k];
-          while (decoder.decodeQueueSize > 24 || decodedQueue.length > 8) {
-            await drainDecoded();
-            if (decoder.decodeQueueSize > 24) await new Promise((r) => setTimeout(r, 2));
+          // Keep Windows D3D11 hardware surface pool strictly unstarved: drain immediately & cap decodeQueueSize
+          while ((decoder.decodeQueueSize > 8 || decodedQueue.length >= 2) && !isCancelled() && !decError && !encoderError) {
+            if (decodedQueue.length) await drainDecoded();
+            else await new Promise((r) => setTimeout(r, 2));
           }
+          if (isCancelled() || decError || encoderError || outFrameIdx >= totalOutFrames) break;
           const rel = s.offset - bStart;
           decoder.decode(new EncodedVideoChunk({
             type: s.isKey ? "key" : "delta",
@@ -632,17 +634,30 @@ export async function exportVideoInBrowser({
             duration: Math.round(s.durSec * 1_000_000),
             data: sliceBuf.subarray(rel, rel + s.size),
           }));
-          if (decodedQueue.length >= 2) await drainDecoded();
+          if (decodedQueue.length >= 1) await drainDecoded();
         }
         i = j + 1;
       }
 
-      if (!decError && !isCancelled()) {
-        await decoder.flush();
+      // CRITICAL FIX for Windows Edge/Chrome D3D11 deadlock at 98%:
+      // Drain & close VideoFrames CONCURRENTLY while decoder.flush() is running so the GPU surface pool never stalls!
+      if (!decError && !encoderError && !isCancelled()) {
+        await drainDecoded();
+        if (outFrameIdx < totalOutFrames && decoder.state === "configured") {
+          let flushing = true;
+          const flushPromise = decoder.flush()
+            .catch((err) => { if (!decError) decError = err; })
+            .finally(() => { flushing = false; });
+          while (flushing && !isCancelled() && !decError && !encoderError) {
+            if (decodedQueue.length) await drainDecoded();
+            else await new Promise((r) => setTimeout(r, 4));
+          }
+          await flushPromise;
+        }
         await drainDecoded();
       }
       while (decodedQueue.length) decodedQueue.shift().close();
-      try { decoder.close(); } catch {}
+      try { if (decoder.state !== "closed") decoder.close(); } catch {}
       if (decError) throw decError;
     } else {
       // ---- PATH B: Detached Invisible Muted <video> (NEVER touches visible stage!) ----
@@ -699,13 +714,15 @@ export async function exportVideoInBrowser({
   }
 
   if (isCancelled()) {
-    try { encoder.close(); } catch {}
+    try { if (encoder.state !== "closed") encoder.close(); } catch {}
     return null;
   }
 
   onProgress({ pct: 99, status: "Empaquetant contenidor .MP4 FastStart...", sub: hwTag });
-  await encoder.flush();
-  encoder.close();
+  if (encoder.state === "configured") {
+    await encoder.flush();
+    encoder.close();
+  }
   if (encoderError) throw encoderError;
 
   const blob = muxer.finalize();
