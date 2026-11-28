@@ -308,6 +308,7 @@ class ExportManager:
         codec: str = "h264",
         frame_codec: str = "png",
         lens_cfg: dict[str, Any] | None = None,
+        roll_keyframes: list[list[float]] | None = None,
     ) -> dict[str, Any]:
         meta = probe_video(src_path)
         dur = meta["duration_s"]
@@ -322,10 +323,27 @@ class ExportManager:
         job_id = uuid.uuid4().hex[:12]
         hw = detect_hardware_encoder()
 
-        in_vcodec = "webp" if frame_codec == "webp" else "png"
+        # Fast pipe input: raw_rgba (zero CPU compression!), webp (~15x faster than 4K PNG), or png
+        if frame_codec == "raw_rgba":
+            pipe_in_args = [
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-s", f"{out_w}x{out_h}", "-r", f"{overlay_fps:.3f}",
+                "-i", "pipe:0",
+            ]
+        elif frame_codec == "webp":
+            pipe_in_args = [
+                "-f", "image2pipe", "-vcodec", "webp", "-r", f"{overlay_fps:.3f}",
+                "-i", "pipe:0",
+            ]
+        else:
+            pipe_in_args = [
+                "-f", "image2pipe", "-vcodec", "png", "-r", f"{overlay_fps:.3f}",
+                "-i", "pipe:0",
+            ]
 
-        # Determine whether optical Digital Lens LUT remap is active
+        # Determine whether optical Digital Lens LUT remap (and dynamic Horizon Lock) is active
         use_lens_lut = False
+        horizon_rotate_expr: str | None = None
         xmap_path = ymap_path = None
         if mode == "mp4" and lens_cfg:
             l_name = str(lens_cfg.get("lens", "wide"))
@@ -335,10 +353,26 @@ class ExportManager:
             l_roll = float(lens_cfg.get("rollOffsetDeg", 0.0))
             if l_name != "wide" or abs(l_zoom - 1.0) > 0.01 or abs(l_px) > 0.01 or abs(l_py) > 0.01 or abs(l_roll) > 0.2:
                 try:
-                    from .lens_export import generate_lens_lut_pair
+                    from .lens_export import (
+                        build_horizon_rotate_expr,
+                        compute_auto_zoom_for_roll,
+                        generate_lens_lut_pair,
+                    )
+                    lut_cfg = dict(lens_cfg)
+                    if l_name == "linear_horizon" and roll_keyframes:
+                        # Bake peak auto-zoom headroom into the Linear LUT, then apply smooth per-frame FFmpeg rotate
+                        kf_pairs = [(float(k[0]), float(k[1])) for k in roll_keyframes if len(k) >= 2]
+                        if kf_pairs:
+                            max_abs_rad = max(abs(k[1]) for k in kf_pairs) * 3.141592653589793 / 180.0
+                            if lens_cfg.get("autoZoom", True):
+                                src_ar = meta["width"] / max(1.0, float(meta["height"]))
+                                dst_ar = out_w / max(1.0, float(out_h))
+                                lut_cfg["autoZoomOverride"] = compute_auto_zoom_for_roll(src_ar, dst_ar, max_abs_rad)
+                            lut_cfg["rollOffsetDeg"] = 0.0
+                            horizon_rotate_expr = build_horizon_rotate_expr(kf_pairs)
                     xmap_path, ymap_path = generate_lens_lut_pair(
                         self.exports_dir.parent / ".gotelem_cache",
-                        meta["width"], meta["height"], out_w, out_h, lens_cfg,
+                        meta["width"], meta["height"], out_w, out_h, lut_cfg,
                     )
                     use_lens_lut = True
                 except Exception:
@@ -349,8 +383,7 @@ class ExportManager:
             out_path = self.exports_dir / out_name
             cmd = [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "image2pipe", "-vcodec", in_vcodec, "-r", f"{overlay_fps:.3f}",
-                "-i", "pipe:0",
+                *pipe_in_args,
                 "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
                 "-b:v", "0", "-crf", "24", "-deadline", "realtime", "-cpu-used", "6",
                 "-auto-alt-ref", "0",
@@ -361,8 +394,7 @@ class ExportManager:
             out_path = self.exports_dir / out_name
             cmd = [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "image2pipe", "-vcodec", in_vcodec, "-r", f"{overlay_fps:.3f}",
-                "-i", "pipe:0",
+                *pipe_in_args,
                 "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
                 "-vendor", "apl0",
                 str(out_path),
@@ -373,8 +405,7 @@ class ExportManager:
             cmd = [
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "lavfi", "-i", f"color=c=#00FF00:s={out_w}x{out_h}:r={overlay_fps:.3f}:d={clip_dur:.3f}",
-                "-f", "image2pipe", "-vcodec", in_vcodec, "-r", f"{overlay_fps:.3f}",
-                "-i", "pipe:0",
+                *pipe_in_args,
                 "-filter_complex", "[0:v][1:v]overlay=0:0:shortest=1[outv]",
                 "-map", "[outv]",
                 "-c:v", hw["encoder"], "-pix_fmt", "yuv420p",
@@ -390,14 +421,18 @@ class ExportManager:
             if t_start > 0.01:
                 cmd += ["-ss", f"{t_start:.3f}"]
             cmd += ["-i", src_path]
-            cmd += [
-                "-f", "image2pipe", "-vcodec", in_vcodec, "-r", f"{overlay_fps:.3f}",
-                "-i", "pipe:0",
-            ]
+            cmd += pipe_in_args
 
             if use_lens_lut and xmap_path and ymap_path:
                 cmd += ["-i", str(xmap_path), "-i", str(ymap_path)]
-                fc = "[0:v][2:v][3:v]remap=format=color[reframed];[reframed][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
+                if horizon_rotate_expr:
+                    fc = (
+                        f"[0:v][2:v][3:v]remap=format=color,"
+                        f"rotate=a='{horizon_rotate_expr}':fillcolor=black:bilinear=1[reframed];"
+                        f"[reframed][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
+                    )
+                else:
+                    fc = "[0:v][2:v][3:v]remap=format=color[reframed];[reframed][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
             elif base_vf:
                 fc = f"[0:v]{base_vf}[base];[base][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
             else:

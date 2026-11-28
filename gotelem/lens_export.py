@@ -29,6 +29,44 @@ def _write_pgm16(path: Path, arr_u16: np.ndarray) -> None:
         f.write(arr_u16.astype(">u2", copy=False).tobytes())
 
 
+def compute_auto_zoom_for_roll(src_ar: float, dst_ar: float, roll_rad: float) -> float:
+    r = abs(roll_rad)
+    if r < 0.002:
+        return 1.0
+    c = abs(math.cos(r))
+    s = abs(math.sin(r))
+    rot_w = dst_ar * c + 1.0 * s
+    rot_h = dst_ar * s + 1.0 * c
+    scale_x = rot_w / max(0.1, dst_ar if dst_ar >= src_ar else src_ar)
+    scale_y = rot_h / (dst_ar / max(0.1, src_ar) if dst_ar >= src_ar else 1.0)
+    crop_x = rot_w / max(0.1, dst_ar)
+    crop_y = rot_h / 1.0
+    return max(1.0, min(2.2, max(scale_x, scale_y, min(crop_x, crop_y))))
+
+
+def build_horizon_rotate_expr(roll_keyframes: list[tuple[float, float]]) -> str:
+    """
+    Build a compact piecewise-linear FFmpeg `rotate` angle expression (in radians, CW positive)
+    from [(t_rel_s, roll_deg), ...] keyframes so Linear + Horizon Lock levels dynamically per frame.
+    """
+    if not roll_keyframes:
+        return "0"
+    if len(roll_keyframes) == 1:
+        return f"{math.radians(roll_keyframes[0][1]):.5f}"
+    # Build nested if(lt(t, t1), lerp, ...) from back to front
+    expr = f"{math.radians(roll_keyframes[-1][1]):.5f}"
+    for i in range(len(roll_keyframes) - 2, -1, -1):
+        t0, r0 = roll_keyframes[i]
+        t1, r1 = roll_keyframes[i + 1]
+        dt = max(1e-4, t1 - t0)
+        rad0 = math.radians(r0)
+        rad1 = math.radians(r1)
+        slope = (rad1 - rad0) / dt
+        seg = f"({rad0:.5f}+{slope:.5f}*(t-{t0:.3f}))"
+        expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    return expr
+
+
 def generate_lens_lut_pair(
     cache_dir: Path,
     src_w: int,
@@ -48,8 +86,10 @@ def generate_lens_lut_pair(
     stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.78 if lens == "hyperview" else 0.58))
     fisheye_k = float(lens_cfg.get("fisheyeK", 1.0))
     roll_deg = float(lens_cfg.get("rollOffsetDeg", 0.0))
+    extra_zoom = max(1.0, float(lens_cfg.get("autoZoomOverride", 1.0)))
+    eff_zoom = zoom * extra_zoom
 
-    sig_str = f"{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
+    sig_str = f"v2_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
     key = hashlib.sha1(sig_str.encode()).hexdigest()[:14]
     lut_dir = cache_dir / "luts"
     lut_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +107,7 @@ def generate_lens_lut_pair(
     px, py = np.meshgrid(xs, ys)
 
     roll_rad = math.radians(roll_deg)
+    zoom = eff_zoom
 
     if lens in ("superview", "hyperview"):
         a = max(0.0, min(0.94, stretch_alpha))

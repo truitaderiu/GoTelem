@@ -21,7 +21,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.0</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.1</button>
         </div>
 
         <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
@@ -316,7 +316,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.0 — Lents Digitals 8:7 (WebGL2) i Customització Total</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.1 — Exportació MP4 4K WebCodecs GPU, Horizon Lock Corregit i Optimització Pro</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>Exportació nativa `.MP4` (H.264/HEVC) fins a 4K al navegador:</b> nou motor WebCodecs GPU + muxer ISO-BMFF FastStart amb còpia exacta de l'àudio AAC, respectant la resolució escollida (`720p`..`4K`) i sense reproduir el vídeo al visor.</li>
+            <li><b>Exportació Local FFmpeg fins a 20× més ràpida:</b> enviament `raw_rgba` / `webp` amb pipelining asíncron + Horizon Lock dinàmic per fotograma.</li>
+            <li><b>Estabilització d'Horitzó (Horizon Lock) calibrada</b> amb el signe real del sensor `GRAV` de la Hero 11, i línies de pista de la preview conduïdes per distància real en sentit d'avanç.</li>
+            <li><b>Optimització de rendiment 60fps:</b> cache `O(1)` de pics màxims, capes offscreen per al timeline i el minimapa GPS, i reutilització de textures WebGL2 (`texSubImage2D`).</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v2.0 — Lents Digitals 8:7 (WebGL2) i Customització Total</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>Motor de Lents Digitals 8:7 en temps real (WebGL2 60fps):</b> canvia entre <code>8:7</code>, <code>16:9</code>, <code>9:16</code>, <code>4:3</code> i <code>1:1</code> amb <b>Wide</b>, <b>SuperView</b>, <b>HyperView</b>, <b>Linear</b> (correcció fisheye) i <b>Linear + Horizon Lock 360°</b> (sensor <code>GRAV</code>) + exportació LUT a FFmpeg GPU.</li>
             <li><b>Customització profunda als 20 widgets:</b> color de text/fons/accent, rotació, cantonades, vora, bloqueig 🔒, logotip PNG/SVG personalitzat, cronòmetre amb timestamp d'inici/final i rellotge GPS UTC real.</li>

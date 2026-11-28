@@ -304,17 +304,30 @@ export function sampleTelemetryAt(telemetry, tSec) {
   };
 }
 
-// Compute running peak up to index `idx` (deterministic for scrubbing & export)
+// O(1) prefix-max cache per (telemetry, field) — eliminates O(N) scans per widget per frame!
+const _peakPrefixCache = new WeakMap();
+
 export function peakSoFar(telemetry, idx, field) {
   const pts = telemetry?.points;
   if (!pts || !pts.length) return 0;
-  let m = 0;
-  const end = Math.min(pts.length - 1, Math.max(0, idx));
-  for (let i = 0; i <= end; i++) {
-    const v = Math.abs(pts[i][field] || 0);
-    if (v > m) m = v;
+  let fieldMap = _peakPrefixCache.get(telemetry);
+  if (!fieldMap) {
+    fieldMap = new Map();
+    _peakPrefixCache.set(telemetry, fieldMap);
   }
-  return m;
+  let arr = fieldMap.get(field);
+  if (!arr || arr.length !== pts.length) {
+    arr = new Float32Array(pts.length);
+    let m = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const v = Math.abs(pts[i][field] || 0);
+      if (v > m) m = v;
+      arr[i] = m;
+    }
+    fieldMap.set(field, arr);
+  }
+  const end = Math.min(arr.length - 1, Math.max(0, idx | 0));
+  return arr[end];
 }
 
 // ---- Shared Canvas2D Primitives ----

@@ -6,6 +6,7 @@ import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, 
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
 import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
+import { exportVideoInBrowser, computeWebExportDimensions } from "./web-exporter.js";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -40,6 +41,7 @@ const state = {
   demoPlaying: false,
   demoTimer: null,
   browserRawGpmf: null,
+  browserVideoFile: null,
   browserVideoUrl: null,
   browserVideoName: "Demo_BoiTaull_Hero11.MP4",
 
@@ -192,21 +194,25 @@ function applyPreset(presetObj, silent = false) {
 }
 
 // ---- Animated Alpine Backdrop (for GitHub Pages Demo Mode without private video!) ----
-function drawDemoBackdrop(w, h, tSec) {
-  if (!state.webMode || state.browserVideoUrl) {
-    demoBgCanvas.style.display = "none";
-    videoEl.style.display = "block";
-    return;
+function drawDemoBackdrop(w, h, tSec, targetCanvas = demoBgCanvas) {
+  const isStage = targetCanvas === demoBgCanvas;
+  if (isStage) {
+    if (!state.webMode || state.browserVideoUrl) {
+      demoBgCanvas.style.display = "none";
+      videoEl.style.display = "block";
+      return;
+    }
+    demoBgCanvas.style.display = "block";
+    videoEl.style.display = "none";
   }
-  demoBgCanvas.style.display = "block";
-  videoEl.style.display = "none";
-  if (demoBgCanvas.width !== w || demoBgCanvas.height !== h) {
-    demoBgCanvas.width = w;
-    demoBgCanvas.height = h;
+  if (targetCanvas.width !== w || targetCanvas.height !== h) {
+    targetCanvas.width = w;
+    targetCanvas.height = h;
   }
-  const ctx = demoBgCanvas.getContext("2d");
+  const ctx = targetCanvas.getContext("2d");
   const smp = sampleTelemetryAt(state.telemetry, tSec);
-  const rollRad = ((smp?.roll || 0) * Math.PI) / 180 * 0.35;
+  // Match 1:1 physical GoPro camera roll so Linear + Horizon Lock cancels tilt to 0.00 deg!
+  const rollRad = ((smp?.roll || 0) * Math.PI) / 180;
 
   ctx.save();
   // Sky gradient
@@ -220,16 +226,22 @@ function drawDemoBackdrop(w, h, tSec) {
   ctx.translate(w * 0.5, h * 0.42);
   ctx.rotate(-rollRad);
 
+  // Oversized sky backdrop inside rotated frame so steep rolls never reveal unrotated corners
+  ctx.fillStyle = sky;
+  ctx.fillRect(-w * 1.5, -h * 1.5, w * 3, h * 1.6);
+
   // Pyrenees mountain peaks
   ctx.fillStyle = "#5f7a98";
   ctx.beginPath();
-  ctx.moveTo(-w, h * 0.2);
+  ctx.moveTo(-w * 1.5, h * 0.2);
+  ctx.lineTo(-w * 0.85, -h * 0.14);
   ctx.lineTo(-w * 0.55, -h * 0.16);
   ctx.lineTo(-w * 0.25, -h * 0.04);
   ctx.lineTo(w * 0.08, -h * 0.22);
   ctx.lineTo(w * 0.38, -h * 0.06);
   ctx.lineTo(w * 0.65, -h * 0.18);
-  ctx.lineTo(w, h * 0.2);
+  ctx.lineTo(w * 1.1, -h * 0.10);
+  ctx.lineTo(w * 1.5, h * 0.2);
   ctx.closePath();
   ctx.fill();
 
@@ -239,28 +251,30 @@ function drawDemoBackdrop(w, h, tSec) {
   snow.addColorStop(0.5, "#dde8f3");
   snow.addColorStop(1, "#c4d4e4");
   ctx.fillStyle = snow;
-  ctx.fillRect(-w, 0, w * 2, h);
+  ctx.fillRect(-w * 1.5, 0, w * 3, h * 1.6);
 
-  // Moving perspective corduroy lines
-  const speed = smp?.speed_kmh || 40;
-  const phase = (tSec * (speed * 0.08)) % 1;
-  ctx.strokeStyle = "rgba(130, 155, 185, 0.28)";
-  ctx.lineWidth = 1.5;
-  for (let i = 1; i <= 14; i++) {
-    const f = Math.pow((i - phase) / 14, 2.2);
-    const y = f * h * 0.68;
+  // Moving perspective corduroy lines approaching the skier (driven by monotonic distance!)
+  const distM = smp?.dist ?? (tSec * 14);
+  const phase = (distM * 0.18) % 1;
+  ctx.strokeStyle = "rgba(120, 148, 180, 0.30)";
+  ctx.lineWidth = Math.max(1.2, h * 0.0022);
+  for (let i = 0; i < 14; i++) {
+    const f = Math.pow((i + phase) / 14, 2.2);
+    const y = f * h * 0.78;
     ctx.beginPath();
-    ctx.moveTo(-w, y);
-    ctx.lineTo(w, y);
+    ctx.moveTo(-w * 1.5, y);
+    ctx.lineTo(w * 1.5, y);
     ctx.stroke();
   }
   ctx.restore();
 
-  // Subtle demo watermark
-  ctx.fillStyle = "rgba(12, 22, 40, 0.58)";
-  ctx.font = `700 ${Math.max(10, Math.min(12, w * 0.02))}px 'JetBrains Mono', monospace`;
-  ctx.textAlign = "center";
-  ctx.fillText("DEMO WEB · Clica 'Obrir vídeo...' per carregar el teu MP4 GoPro (100% privat)", w * 0.5, h * 0.44);
+  // Subtle demo watermark (only on interactive stage preview, not exported MP4)
+  if (isStage) {
+    ctx.fillStyle = "rgba(12, 22, 40, 0.58)";
+    ctx.font = `700 ${Math.max(10, Math.min(12, w * 0.02))}px 'JetBrains Mono', monospace`;
+    ctx.textAlign = "center";
+    ctx.fillText("DEMO WEB · Clica 'Obrir vídeo...' per carregar el teu MP4 GoPro (100% privat)", w * 0.5, h * 0.44);
+  }
 }
 
 // ---- Stage Sizing, WebGL2 Digital Lenses & HUD Drawing ----
@@ -1681,6 +1695,7 @@ async function loadBrowserMp4File(file) {
   try {
     const raw = await extractGpmfFromBrowserFile(file);
     state.browserRawGpmf = raw;
+    state.browserVideoFile = file;
     state.browserVideoName = file.name;
     if (state.browserVideoUrl) URL.revokeObjectURL(state.browserVideoUrl);
     state.browserVideoUrl = URL.createObjectURL(file);
@@ -1713,6 +1728,7 @@ async function loadBrowserMp4File(file) {
 function loadDemoSession() {
   const raw = createDemoTelemetryRaw();
   state.browserRawGpmf = raw;
+  state.browserVideoFile = null;
   state.browserVideoUrl = null;
   state.browserVideoName = "Demo_Pyrenees_Hero11.MP4";
   const telem = processTelemetryBrowser(raw, state.filters);
@@ -1863,15 +1879,25 @@ function refreshGpsLabUI() {
   requestAnimationFrame(() => renderGpsDiffLab($("diffMapCanvas"), $("diffAltCanvas"), state.telemetry));
 }
 
-// ---- Export Video (GPU FFmpeg in Local Mode | Browser Canvas WebM in Static Web Mode) ----
+// ---- Export Video (GPU FFmpeg in Local Mode | Hardware WebCodecs MP4 in Static Web Mode) ----
+function updateExportSummary() {
+  if (!state.videoMeta) return;
+  const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
+  const res = $("expRes").value;
+  const aspect = $("expAspect").value;
+  const dims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, res, aspect);
+  const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
+  const enc = state.webMode
+    ? `WebCodecs GPU MP4 · ${dims.width}×${dims.height} · ${lensTag}`
+    : `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} · ${lensTag}`;
+  $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+}
+
 function openExportModal() {
   if (!state.videoMeta) return;
   if (state.lens.aspect !== "original") $("expAspect").value = state.lens.aspect;
   else if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
-  const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
-  const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
-  const enc = state.webMode ? `Navegador WebM · ${lensTag}` : `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${lensTag}`;
-  $("expSummaryInfo").textContent = `Tram: ${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+  updateExportSummary();
   $("exportProgressBox").style.display = "none";
   $("exportDoneBox").style.display = "none";
   $("btnStartExport").disabled = false;
@@ -1879,121 +1905,94 @@ function openExportModal() {
   $("exportModal").classList.add("open");
 }
 
-async function runBrowserWebmExport() {
-  // Pure client-side Canvas MediaRecorder export for GitHub Pages static web!
+function buildRollKeyframes(trimStart, trimEnd) {
+  if (state.lens.lens !== "linear_horizon" || !state.telemetry?.points?.length) return null;
+  const maxAbs = state.lens.horizonLockMode === "45" ? 45 : state.lens.horizonLockMode === "25" ? 25 : 360;
+  const offsetDeg = state.lens.rollOffsetDeg || 0;
+  const syncS = (state.global.timeSyncMs || 0) / 1000;
+  const dur = Math.max(0.2, trimEnd - trimStart);
+  const step = Math.max(0.25, dur / 80); // up to ~80 compact smooth keyframes
+  const kfs = [];
+  for (let rel = 0; rel <= dur + 0.01; rel += step) {
+    const tAbs = Math.min(trimEnd, trimStart + rel);
+    const smp = sampleTelemetryAt(state.telemetry, tAbs + syncS);
+    const clamped = Math.max(-maxAbs, Math.min(maxAbs, smp?.roll || 0));
+    kfs.push([Number(rel.toFixed(3)), Number((offsetDeg + clamped).toFixed(2))]);
+  }
+  return kfs;
+}
+
+async function runBrowserMp4Export() {
+  // Pure client-side WebCodecs Hardware MP4 Exporter (NEVER plays the visible stage video!)
   state.exporting = true;
   state.exportCancelled = false;
   stopDemoPlayback();
   videoEl.pause();
+  updateTimecode();
   $("btnStartExport").disabled = true;
   $("btnCancelExport").style.display = "inline-flex";
   $("exportProgressBox").style.display = "block";
   $("exportDoneBox").style.display = "none";
+  $("expPctText").textContent = "0%";
+  $("expProgressFill").style.width = "0%";
+  $("expStatusText").textContent = "Inicialitzant motor WebCodecs GPU MP4...";
+  $("expSubText").textContent = "";
 
   try {
-    await prewarmMapTiles(state.widgets, state.telemetry);
-    const ar = getEffectiveStageAspect();
-    let outW, outH;
-    if (ar >= 1) { outW = 1280; outH = Math.max(2, Math.round(1280 / ar) & ~1); }
-    else { outH = 1280; outW = Math.max(2, Math.round(1280 * ar) & ~1); }
-    const canvas = document.createElement("canvas");
-    canvas.width = outW; canvas.height = outH;
-    const ctx = canvas.getContext("2d");
-    const hudC = document.createElement("canvas");
-    hudC.width = outW; hudC.height = outH;
-    const hudCctx = hudC.getContext("2d");
-    const useLens = isLensPipelineActive(state.lens) && lensRenderer.ready;
-
-    const drawCompositeFrame = (srcEl, srcW, srcH, ft) => {
-      if (useLens) {
-        const smp = sampleTelemetryAt(state.telemetry, ft + (state.global.timeSyncMs || 0) / 1000);
-        const ok = lensRenderer.render(srcEl, outW, outH, srcW, srcH, state.lens, smp?.roll || 0);
-        if (ok) ctx.drawImage(lensCanvas, 0, 0, outW, outH);
-        else ctx.drawImage(srcEl, 0, 0, outW, outH);
-      } else {
-        ctx.drawImage(srcEl, 0, 0, outW, outH);
-      }
-      hudCctx.clearRect(0, 0, outW, outH);
-      renderHudFrame(hudCctx, outW, outH, state, ft);
-      ctx.drawImage(hudC, 0, 0);
-    };
-
-    const stream = canvas.captureStream(30);
-    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm";
-    const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 6_000_000 });
-    const chunks = [];
-    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-    const stopped = new Promise((res) => { recorder.onstop = res; });
-    recorder.start();
-
-    const tStart = state.trimStart || 0;
-    const tEnd = state.trimEnd || state.videoMeta.duration_s || 10;
-    const dur = Math.max(0.5, tEnd - tStart);
-
-    if (state.browserVideoUrl) {
-      videoEl.currentTime = tStart;
-      await new Promise((r) => videoEl.addEventListener("seeked", r, { once: true }));
-      videoEl.play();
-      await new Promise((resolve) => {
-        const loop = () => {
-          if (state.exportCancelled || videoEl.currentTime >= tEnd || videoEl.ended) { videoEl.pause(); resolve(); return; }
-          drawCompositeFrame(videoEl, videoEl.videoWidth || state.videoMeta.width, videoEl.videoHeight || state.videoMeta.height, videoEl.currentTime);
-          const pct = Math.min(99, Math.round(((videoEl.currentTime - tStart) / dur) * 100));
-          $("expPctText").textContent = `${pct}%`;
-          $("expProgressFill").style.width = `${pct}%`;
-          $("expStatusText").textContent = "Gravant composició WebM al navegador...";
-          requestAnimationFrame(loop);
-        };
-        requestAnimationFrame(loop);
-      });
-    } else {
-      // Demo mode fast 8s preview clip
-      const demoDur = Math.min(dur, 8);
-      const frames = Math.round(demoDur * 25);
-      const srcW = useLens ? 960 : outW;
-      const srcH = useLens ? 840 : outH;
-      for (let i = 0; i < frames; i++) {
-        if (state.exportCancelled) break;
-        const ft = tStart + i / 25;
-        drawDemoBackdrop(srcW, srcH, ft);
-        drawCompositeFrame(demoBgCanvas, srcW, srcH, ft);
-        const pct = Math.round(((i + 1) / frames) * 100);
+    const res = await exportVideoInBrowser({
+      state,
+      file: state.browserVideoFile,
+      videoUrl: state.browserVideoUrl,
+      resolution: $("expRes").value,
+      aspect: $("expAspect").value,
+      overlayFps: Number($("expFps").value) || 30,
+      quality: $("expQuality").value,
+      codec: $("expCodec").value,
+      muteAudio: $("expMute").checked,
+      trimStart: state.trimStart || 0,
+      trimEnd: state.trimEnd || state.videoMeta.duration_s,
+      drawDemoFn: (cvs, dw, dh, ft) => drawDemoBackdrop(dw, dh, ft, cvs),
+      isCancelled: () => state.exportCancelled,
+      onProgress: ({ pct, status, sub }) => {
         $("expPctText").textContent = `${pct}%`;
         $("expProgressFill").style.width = `${pct}%`;
-        $("expStatusText").textContent = "Generant clip Demo WebM...";
-        await new Promise((r) => setTimeout(r, 38));
-      }
-    }
+        if (status) $("expStatusText").textContent = status;
+        if (sub !== undefined) $("expSubText").textContent = sub;
+      },
+    });
 
-    recorder.stop();
-    await stopped;
-    if (!state.exportCancelled) {
-      const blob = new Blob(chunks, { type: "video/webm" });
-      const url = URL.createObjectURL(blob);
-      const fname = `${state.browserVideoName.replace(/\.[^.]+$/, "")}_gotelem.webm`;
+    if (res && !state.exportCancelled) {
+      const url = URL.createObjectURL(res.blob);
+      const fname = `${state.browserVideoName.replace(/\.[^.]+$/, "")}_gotelem_${res.width}x${res.height}.mp4`;
       $("expPctText").textContent = "100%";
       $("expProgressFill").style.width = "100%";
-      $("expStatusText").textContent = "Vídeo WebM generat al navegador!";
+      $("expStatusText").textContent = `MP4 generat en ${res.elapsedS}s (${res.width}×${res.height}${res.hasAudio ? " + àudio original" : ""})!`;
       $("exportDoneBox").style.display = "block";
-      $("expDonePath").textContent = `${fname} (${(blob.size / 1048576).toFixed(1)} MB)`;
+      $("expDonePath").textContent = `${fname} (${(res.blob.size / 1048576).toFixed(1)} MB)`;
       $("expDownloadLink").href = url;
       $("expDownloadLink").download = fname;
       $("btnOpenExportsFolder").style.display = "none";
+      showToast(`✅ MP4 ${res.width}×${res.height} llest!`);
+    } else if (state.exportCancelled) {
+      $("expStatusText").textContent = "Exportació cancel·lada.";
     }
+  } catch (err) {
+    $("expStatusText").textContent = `❌ Error: ${err.message}`;
+    showToast(`Error exportant: ${err.message}`);
   } finally {
     state.exporting = false;
     $("btnStartExport").disabled = false;
     $("btnCancelExport").style.display = "none";
-    layoutStage();
   }
 }
 
 async function runVideoExport() {
-  if (state.webMode) { return runBrowserWebmExport(); }
+  if (state.webMode) { return runBrowserMp4Export(); }
   if (state.exporting || !state.currentVideoPath) return;
   state.exporting = true;
   state.exportCancelled = false;
   videoEl.pause();
+  updateTimecode();
 
   $("btnStartExport").disabled = true;
   $("btnCancelExport").style.display = "inline-flex";
@@ -2003,23 +2002,34 @@ async function runVideoExport() {
   $("expStatusText").textContent = "Carregant tessel·les de mapa i iniciant FFmpeg GPU...";
   $("expPctText").textContent = "0%";
   $("expProgressFill").style.width = "0%";
+  $("expSubText").textContent = "";
 
   try {
     await prewarmMapTiles(state.widgets, state.telemetry);
     const aspect = $("expAspect").value;
+    const resolution = $("expRes").value;
+    const tStart = state.trimStart || 0;
+    const tEnd = state.trimEnd || state.videoMeta.duration_s;
+
+    // Pick fastest frame transport: raw_rgba (zero CPU compress!) <=1080p, webp (~15x faster than PNG!) for 2.5K/4K
+    const estDims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, resolution, aspect);
+    const useRawRgba = (estDims.width * estDims.height) <= (1920 * 1200);
+    const frameCodec = useRawRgba ? "raw_rgba" : "webp";
+
     const payload = {
       path: state.currentVideoPath,
       mode: $("expMode").value,
-      resolution: $("expRes").value,
+      resolution,
       aspect,
       overlay_fps: Number($("expFps").value),
-      trim_start: state.trimStart || 0,
-      trim_end: state.trimEnd || state.videoMeta.duration_s,
+      trim_start: tStart,
+      trim_end: tEnd,
       mute_audio: $("expMute").checked,
       quality: $("expQuality").value,
       codec: $("expCodec").value,
-      frame_codec: "png",
+      frame_codec: frameCodec,
       lens_cfg: state.lens,
+      roll_keyframes: buildRollKeyframes(tStart, tEnd),
     };
     const startResp = await fetch("/api/export/start", {
       method: "POST",
@@ -2032,7 +2042,7 @@ async function runVideoExport() {
 
     const expCanvas = document.createElement("canvas");
     expCanvas.width = session.width; expCanvas.height = session.height;
-    const expCtx = expCanvas.getContext("2d");
+    const expCtx = expCanvas.getContext("2d", { willReadFrequently: useRawRgba });
 
     // Only remap widget coords if stage was still in 8:7 original while exporting cropped aspect
     const crop = state.lens.aspect === "original" ? getAspectCropRect(aspect) : { x: 0, y: 0, w: 1, h: 1 };
@@ -2049,17 +2059,40 @@ async function runVideoExport() {
     const fps = session.overlay_fps;
     const t0 = performance.now();
 
+    // 2-stage async pipeline: render frame N+1 on Canvas2D while uploading frame N to FFmpeg GPU!
+    let pendingUpload = null;
+    const uploadFrame = async (body, contentType) => {
+      const r = await fetch(`/api/export/frame?job_id=${session.job_id}`, {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body,
+      });
+      if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error(err.error || "Error enviant frame"); }
+    };
+
     for (let i = 0; i < total; i++) {
       if (state.exportCancelled) {
+        if (pendingUpload) await pendingUpload.catch(() => {});
         await fetch("/api/export/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
         $("expStatusText").textContent = "Exportació cancel·lada.";
         return;
       }
       renderHudFrame(expCtx, session.width, session.height, exportState, session.trim_start + i / fps);
-      const blob = await new Promise((res) => expCanvas.toBlob(res, "image/png"));
-      const r = await fetch(`/api/export/frame?job_id=${session.job_id}`, { method: "POST", headers: { "Content-Type": "image/png" }, body: blob });
-      if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error(err.error || "Error enviant frame"); }
-      if (i % 3 === 0 || i === total - 1) {
+
+      let frameBody, contentType;
+      if (useRawRgba) {
+        // Zero-compression raw RGBA buffer (copy slice so next frame render won't overwrite in-flight buffer)
+        frameBody = expCtx.getImageData(0, 0, session.width, session.height).data.buffer;
+        contentType = "application/octet-stream";
+      } else {
+        frameBody = await new Promise((res) => expCanvas.toBlob(res, "image/webp", 0.90));
+        contentType = "image/webp";
+      }
+
+      if (pendingUpload) await pendingUpload;
+      pendingUpload = uploadFrame(frameBody, contentType);
+
+      if (i % 4 === 0 || i === total - 1) {
         const pct = Math.min(99, Math.round(((i + 1) / total) * 100));
         const elapsed = (performance.now() - t0) / 1000;
         const speedFps = (i + 1) / Math.max(0.1, elapsed);
@@ -2070,6 +2103,7 @@ async function runVideoExport() {
         $("expSubText").textContent = `Frame ${i + 1}/${total} · ${speedFps.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`;
       }
     }
+    if (pendingUpload) await pendingUpload;
 
     $("expStatusText").textContent = "Finalitzant muxing MP4 amb FFmpeg GPU...";
     const finResp = await fetch("/api/export/finish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
@@ -2247,6 +2281,9 @@ function bindEvents() {
   $("btnLabReset").onclick = () => { state.filters = { ...DEFAULT_FILTERS }; reloadTelemetryWithFilters(); showToast("Filtres GPS restablerts"); };
 
   $("btnOpenExport").onclick = openExportModal;
+  ["expRes", "expAspect", "expMode", "expFps", "expCodec"].forEach((id) => {
+    $(id).onchange = updateExportSummary;
+  });
   $("btnStartExport").onclick = runVideoExport;
   $("btnCancelExport").onclick = () => { state.exportCancelled = true; };
   $("btnOpenExportsFolder").onclick = () => fetch("/api/exports/open-folder", { method: "POST" });

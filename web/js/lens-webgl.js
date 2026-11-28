@@ -189,16 +189,18 @@ export function computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) {
   if (r < 0.002) return 1.0;
   const c = Math.abs(Math.cos(r));
   const s = Math.abs(Math.sin(r));
-  // Inscribed rectangle bounding box in isotropic coordinates
-  const halfW = dstAspect;
-  const halfH = 1.0;
-  const rotW = halfW * c + halfH * s;
-  const rotH = halfW * s + halfH * c;
-  // Compare against unrotated baseline crop inside source
-  const baseW = dstAspect >= srcAspect ? dstAspect : dstAspect;
-  const scaleX = rotW / Math.max(0.1, baseW);
-  const scaleY = rotH / 1.0;
-  return Math.max(1.0, Math.min(2.2, Math.max(scaleX, scaleY)));
+  // Output rectangle corners in isotropic coordinates: (±dstAspect, ±1.0)
+  // After counter-rotation by r, bounding box in source isotropic space is (rotW, rotH)
+  const rotW = dstAspect * c + 1.0 * s;
+  const rotH = dstAspect * s + 1.0 * c;
+  // Unrotated inscribed baseline inside the source sensor frame
+  const baseW = Math.max(dstAspect, srcAspect);
+  const scaleX = rotW / Math.max(0.1, dstAspect >= srcAspect ? dstAspect : srcAspect);
+  const scaleY = rotH / (dstAspect >= srcAspect ? (dstAspect / Math.max(0.1, srcAspect)) : 1.0);
+  // Also guarantee corners stay inside the unrotated destination crop envelope
+  const cropScaleX = rotW / Math.max(0.1, dstAspect);
+  const cropScaleY = rotH / 1.0;
+  return Math.max(1.0, Math.min(2.2, Math.max(scaleX, scaleY, Math.min(cropScaleX, cropScaleY))));
 }
 
 export class WebGLLensRenderer {
@@ -206,6 +208,10 @@ export class WebGLLensRenderer {
     this.canvas = canvas;
     this.gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true, alpha: false });
     this.ready = false;
+    this._texW = 0;
+    this._texH = 0;
+    this._lastVideoEl = null;
+    this._lastVideoTime = -1;
     if (!this.gl) return;
     this._init();
   }
@@ -266,10 +272,10 @@ export class WebGLLensRenderer {
     this.ready = true;
   }
 
-  render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0) {
+  render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0, forceUpload = false) {
     if (!this.ready || !sourceEl) return false;
-    // Skip if video has no decoded frame yet
-    if (sourceEl.tagName === "VIDEO" && sourceEl.readyState < 2) return false;
+    const isVideo = sourceEl.tagName === "VIDEO";
+    if (isVideo && sourceEl.readyState < 2) return false;
 
     const gl = this.gl;
     if (this.canvas.width !== outW || this.canvas.height !== outH) {
@@ -281,10 +287,34 @@ export class WebGLLensRenderer {
     gl.useProgram(this.prog);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    try {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
-    } catch {
-      return false;
+
+    // Optimize GPU texture upload: skip redundant video uploads when paused at same timestamp,
+    // and reuse allocated GPU texture storage with texSubImage2D whenever dimensions match.
+    const curVidTime = isVideo ? sourceEl.currentTime : -1;
+    const canSkipUpload = !forceUpload && isVideo && sourceEl.paused &&
+      this._lastVideoEl === sourceEl && Math.abs(curVidTime - this._lastVideoTime) < 1e-4 &&
+      this._texW === srcW && this._texH === srcH;
+
+    if (!canSkipUpload) {
+      try {
+        if (this._texW === srcW && this._texH === srcH && this._texW > 0) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
+          this._texW = srcW;
+          this._texH = srcH;
+        }
+        this._lastVideoEl = isVideo ? sourceEl : null;
+        this._lastVideoTime = curVidTime;
+      } catch {
+        try {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
+          this._texW = srcW;
+          this._texH = srcH;
+        } catch {
+          return false;
+        }
+      }
     }
 
     const srcAspect = srcW / Math.max(1, srcH);
@@ -296,7 +326,9 @@ export class WebGLLensRenderer {
       let lockRoll = liveRollDeg;
       if (cfg.horizonLockMode === "45") lockRoll = Math.max(-45, Math.min(45, lockRoll));
       else if (cfg.horizonLockMode === "25") lockRoll = Math.max(-25, Math.min(25, lockRoll));
-      rollDeg -= lockRoll;
+      // Positive Hero 11 GRAV roll = camera tilted CW = image horizon tilted CCW;
+      // in inverse-mapping NDC (+y up), +rollRad samples CCW-rotated source to rotate output CW back to level!
+      rollDeg += lockRoll;
     }
     const rollRad = (rollDeg * Math.PI) / 180;
     const autoZoom = cfg.autoZoom && Math.abs(rollRad) > 0.005 ? computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) : 1.0;

@@ -258,7 +258,7 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "1.0.0",
+                        "version": "2.1.0",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),
@@ -440,6 +440,7 @@ def make_handler(state: GoTelemState):
                         codec=data.get("codec", "h264"),
                         frame_codec=data.get("frame_codec", "png"),
                         lens_cfg=data.get("lens_cfg"),
+                        roll_keyframes=data.get("roll_keyframes"),
                     )
                     self._send_json(res)
                     return

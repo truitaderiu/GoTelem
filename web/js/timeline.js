@@ -2,6 +2,10 @@
 
 import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js";
 
+// Offscreen static waveform layer cache: avoids redrawing thousands of curve points at 60fps
+let _tlBgCanvas = null;
+let _tlBgKey = "";
+
 export function renderTimeline(canvas, state, hoverX = null) {
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 10 || rect.height < 10) return;
@@ -13,19 +17,66 @@ export function renderTimeline(canvas, state, hoverX = null) {
     canvas.height = H;
   }
 
-  const ctx = canvas.getContext("2d");
-  ctx.save();
-  ctx.scale(dpr, dpr);
+  const telemetry = state.telemetry;
+  const dur = state.videoMeta?.duration_s || telemetry?.duration_s || 1;
   const w = rect.width;
   const h = rect.height;
+  const rulerH = 22;
 
+  const cacheKey = `${W}x${H}_${dpr}_${dur.toFixed(3)}_${telemetry?.points?.length || 0}_${telemetry?.diagnostics?.repaired_points || 0}_${state.lanes.speed ? 1 : 0}${state.lanes.alt ? 1 : 0}${state.lanes.g ? 1 : 0}_${(state.trimStart || 0).toFixed(2)}_${(state.trimEnd || dur).toFixed(2)}`;
+  const needRebuild = !_tlBgCanvas || _tlBgCanvas.width !== W || _tlBgCanvas.height !== H || _tlBgKey !== cacheKey || _tlBgCanvas._telRef !== telemetry;
+
+  if (needRebuild) {
+    if (!_tlBgCanvas) _tlBgCanvas = document.createElement("canvas");
+    _tlBgCanvas.width = W;
+    _tlBgCanvas.height = H;
+    _tlBgCanvas._telRef = telemetry;
+    _tlBgKey = cacheKey;
+
+    const bctx = _tlBgCanvas.getContext("2d");
+    bctx.save();
+    bctx.scale(dpr, dpr);
+    drawTimelineStaticLayer(bctx, w, h, state, telemetry, dur, rulerH);
+    bctx.restore();
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(_tlBgCanvas, 0, 0);
+  ctx.scale(dpr, dpr);
+
+  // 8. Hover Crosshair (dynamic)
+  if (hoverX !== null && hoverX >= 0 && hoverX <= w) {
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hoverX, rulerH); ctx.lineTo(hoverX, h); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 9. Live Playhead (dynamic)
+  const playX = Math.max(0, Math.min(w, ((state.currentTime || 0) / dur) * w));
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(playX, 0); ctx.lineTo(playX, h); ctx.stroke();
+
+  ctx.fillStyle = "#00d2ff";
+  ctx.beginPath();
+  ctx.moveTo(playX - 6, 0);
+  ctx.lineTo(playX + 6, 0);
+  ctx.lineTo(playX, 9);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawTimelineStaticLayer(ctx, w, h, state, telemetry, dur, rulerH) {
   ctx.fillStyle = "#0b0e15";
   ctx.fillRect(0, 0, w, h);
 
-  const telemetry = state.telemetry;
-  const dur = state.videoMeta?.duration_s || telemetry?.duration_s || 1;
   const pts = telemetry?.points || [];
-  const rulerH = 22;
   const dopH = 12;
   const graphTop = rulerH + 4;
   const graphBot = h - dopH - 6;
@@ -53,7 +104,7 @@ export function renderTimeline(canvas, state, hoverX = null) {
   if (pts.length > 1) {
     const step = Math.max(1, Math.floor(pts.length / Math.min(w, 600)));
 
-    // 2. Altitude Lane (Green translucent area)
+    // 2. Altitude Lane
     if (state.lanes.alt) {
       const minA = telemetry.stats?.min_alt_m ?? 0;
       const spanA = Math.max(5, (telemetry.stats?.max_alt_m ?? 100) - minA);
@@ -81,7 +132,7 @@ export function renderTimeline(canvas, state, hoverX = null) {
       ctx.stroke();
     }
 
-    // 3. Speed Lane (Electric Cyan)
+    // 3. Speed Lane
     if (state.lanes.speed) {
       const maxS = Math.max(10, telemetry.stats?.max_speed_kmh || 60);
       ctx.beginPath();
@@ -111,7 +162,7 @@ export function renderTimeline(canvas, state, hoverX = null) {
       ctx.stroke();
     }
 
-    // 4. G-Force Lane (Coral spikes)
+    // 4. G-Force Lane
     if (state.lanes.g) {
       const maxG = Math.max(2.5, telemetry.stats?.max_g || 3);
       ctx.beginPath();
@@ -140,7 +191,7 @@ export function renderTimeline(canvas, state, hoverX = null) {
       ctx.fillRect(x0, stripY, bw, dopH - 2);
     }
 
-    // 6. Auto-Detected Peak Moment Pins on Ruler
+    // 6. Auto-Detected Peak Moment Pins
     const pinColors = {
       top_speed: "#00d2ff",
       max_g: "#ff3b5c",
@@ -176,31 +227,6 @@ export function renderTimeline(canvas, state, hoverX = null) {
   if (state.trimEnd < dur - 0.05) {
     ctx.beginPath(); ctx.moveTo(outX, rulerH); ctx.lineTo(outX, h); ctx.stroke();
   }
-
-  // 8. Hover Crosshair
-  if (hoverX !== null && hoverX >= 0 && hoverX <= w) {
-    ctx.strokeStyle = "rgba(255,255,255,0.35)";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath(); ctx.moveTo(hoverX, rulerH); ctx.lineTo(hoverX, h); ctx.stroke();
-    ctx.setLineDash([]);
-  }
-
-  // 9. Live Playhead
-  const playX = Math.max(0, Math.min(w, ((state.currentTime || 0) / dur) * w));
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(playX, 0); ctx.lineTo(playX, h); ctx.stroke();
-
-  ctx.fillStyle = "#00d2ff";
-  ctx.beginPath();
-  ctx.moveTo(playX - 6, 0);
-  ctx.lineTo(playX + 6, 0);
-  ctx.lineTo(playX, 9);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.restore();
 }
 
 export function formatHoverTooltip(telemetry, tSec, unitSystem) {
