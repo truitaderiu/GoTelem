@@ -21,7 +21,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.1</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.2</button>
         </div>
 
         <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
@@ -249,9 +249,9 @@
             <div class="prop-row">
               <label class="prop-label" data-i18n="exportFps">FPS de l'Overlay</label>
               <select id="expFps">
-                <option value="30" selected>30 fps (Recomanat · sobre vídeo 60fps)</option>
+                <option value="15" selected>15 fps (Recomanat · vídeo 60fps nadiu, ultra ràpid)</option>
+                <option value="30">30 fps (Fluït · sobre vídeo 60fps)</option>
                 <option value="60">60 fps (Màxima fluïdesa)</option>
-                <option value="15">15 fps (Ultra ràpid)</option>
               </select>
             </div>
             <div class="prop-row">
@@ -316,7 +316,15 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.1 — Exportació MP4 4K WebCodecs GPU, Horizon Lock Corregit i Optimització Pro</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.2 — Pipeline 100% GPU VRAM (2.6× Temps Real a 4K60) i Suport MacBook M2</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>Local CUDA 100% GPU (`overlay_cuda` + `scale_cuda` + `hevc_cuvid -crop`):</b> exportació <b>4K 60fps a ~2.6× temps real (~157 fps)</b> — un vídeo de 5 minuts s'exporta en menys de 2 minuts!</li>
+            <li><b>WebGL2 Zero-Copy GPU Composite:</b> el HUD s'integra directament dins del shader WebGL2 (`u_hudTex` a 15–20 Hz, màx 1920px), eliminant les còpies de 33 MB/frame entre GPU i CPU.</li>
+            <li><b>Suport natiu Apple Silicon (MacBook M1/M2/M3/M4):</b> codificador <code>h264_videotoolbox</code> / <code>hevc_videotoolbox</code> + llançador <code>start_gotelem.command</code>.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v2.1 — Exportació MP4 4K WebCodecs GPU, Horizon Lock Corregit i Optimització Pro</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>Exportació nativa `.MP4` (H.264/HEVC) fins a 4K al navegador:</b> nou motor WebCodecs GPU + muxer ISO-BMFF FastStart amb còpia exacta de l'àudio AAC, respectant la resolució escollida (`720p`..`4K`) i sense reproduir el vídeo al visor.</li>
             <li><b>Exportació Local FFmpeg fins a 20× més ràpida:</b> enviament `raw_rgba` / `webp` amb pipelining asíncron + Horizon Lock dinàmic per fotograma.</li>

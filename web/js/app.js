@@ -6,7 +6,7 @@ import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, 
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
 import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
-import { exportVideoInBrowser, computeWebExportDimensions } from "./web-exporter.js";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport } from "./web-exporter.js";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -1880,17 +1880,31 @@ function refreshGpsLabUI() {
 }
 
 // ---- Export Video (GPU FFmpeg in Local Mode | Hardware WebCodecs MP4 in Static Web Mode) ----
+let _summaryProbeSeq = 0;
 function updateExportSummary() {
   if (!state.videoMeta) return;
   const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
   const res = $("expRes").value;
   const aspect = $("expAspect").value;
+  const fps = Number($("expFps").value) || 30;
   const dims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, res, aspect);
   const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
-  const enc = state.webMode
-    ? `WebCodecs GPU MP4 · ${dims.width}×${dims.height} · ${lensTag}`
-    : `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} · ${lensTag}`;
-  $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+  if (!state.webMode) {
+    const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} · ${lensTag}`;
+    $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+    return;
+  }
+  const baseTxt = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · WebCodecs MP4 · ${dims.width}×${dims.height} · ${lensTag}`;
+  $("expSummaryInfo").textContent = baseTxt;
+  const seq = ++_summaryProbeSeq;
+  probeWebEncoderSupport(dims.width, dims.height, fps, $("expQuality").value, $("expCodec").value).then((info) => {
+    if (seq !== _summaryProbeSeq || !info) return;
+    if (info.hwMode === "prefer-hardware") {
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU Hardware`;
+    } else {
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ Chrome CPU (per NVENC 3× ràpid a 4K60, usa start_gotelem.bat)`;
+    }
+  }).catch(() => {});
 }
 
 function openExportModal() {
@@ -2011,14 +2025,15 @@ async function runVideoExport() {
     const tStart = state.trimStart || 0;
     const tEnd = state.trimEnd || state.videoMeta.duration_s;
 
-    // Pick fastest frame transport: raw_rgba (zero CPU compress!) <=1080p, webp (~15x faster than PNG!) for 2.5K/4K
+    // Pick fastest frame transport: raw_rgba (zero CPU compress!) when overlay <=1920px (always true for MP4!), webp for huge alpha-only exports
+    const mode = $("expMode").value;
     const estDims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, resolution, aspect);
-    const useRawRgba = (estDims.width * estDims.height) <= (1920 * 1200);
+    const useRawRgba = (mode === "mp4") || ((estDims.width * estDims.height) <= (1920 * 1200));
     const frameCodec = useRawRgba ? "raw_rgba" : "webp";
 
     const payload = {
       path: state.currentVideoPath,
-      mode: $("expMode").value,
+      mode,
       resolution,
       aspect,
       overlay_fps: Number($("expFps").value),
@@ -2040,8 +2055,10 @@ async function runVideoExport() {
     if (session.error) throw new Error(session.error);
     state.activeExportJobId = session.job_id;
 
+    const ovW = session.overlay_width || session.width;
+    const ovH = session.overlay_height || session.height;
     const expCanvas = document.createElement("canvas");
-    expCanvas.width = session.width; expCanvas.height = session.height;
+    expCanvas.width = ovW; expCanvas.height = ovH;
     const expCtx = expCanvas.getContext("2d", { willReadFrequently: useRawRgba });
 
     // Only remap widget coords if stage was still in 8:7 original while exporting cropped aspect
@@ -2077,12 +2094,11 @@ async function runVideoExport() {
         $("expStatusText").textContent = "Exportació cancel·lada.";
         return;
       }
-      renderHudFrame(expCtx, session.width, session.height, exportState, session.trim_start + i / fps);
+      renderHudFrame(expCtx, ovW, ovH, exportState, session.trim_start + i / fps);
 
       let frameBody, contentType;
       if (useRawRgba) {
-        // Zero-compression raw RGBA buffer (copy slice so next frame render won't overwrite in-flight buffer)
-        frameBody = expCtx.getImageData(0, 0, session.width, session.height).data.buffer;
+        frameBody = expCtx.getImageData(0, 0, ovW, ovH).data.buffer;
         contentType = "application/octet-stream";
       } else {
         frameBody = await new Promise((res) => expCanvas.toBlob(res, "image/webp", 0.90));

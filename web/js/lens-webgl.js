@@ -20,6 +20,8 @@ in vec2 v_uv;
 out vec4 outColor;
 
 uniform sampler2D u_tex;
+uniform sampler2D u_hudTex;
+uniform int u_hasHud;
 uniform float u_srcAspect;     // e.g. 3840/3360 = 1.142857 (8:7)
 uniform float u_dstAspect;     // e.g. 16/9 = 1.7777, 9/16 = 0.5625
 uniform int u_lensMode;        // 0=wide, 1=superview, 2=hyperview, 3=linear, 4=linear_horizon
@@ -134,11 +136,20 @@ void main() {
   // Video textures have texUv.y=0 at top, texUv.y=1 at bottom
   vec2 texUv = vec2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
 
+  vec4 vid;
   if (texUv.x < 0.0 || texUv.x > 1.0 || texUv.y < 0.0 || texUv.y > 1.0) {
-    outColor = vec4(0.02, 0.03, 0.05, 1.0);
-    return;
+    vid = vec4(0.02, 0.03, 0.05, 1.0);
+  } else {
+    vid = texture(u_tex, texUv);
   }
-  outColor = texture(u_tex, texUv);
+
+  if (u_hasHud == 1) {
+    // Single-pass GPU HUD alpha composite (eliminates 33MB/frame GPU->CPU->GPU 2D canvas readback!)
+    vec4 hud = texture(u_hudTex, vec2(v_uv.x, 1.0 - v_uv.y));
+    outColor = vec4(mix(vid.rgb, hud.rgb, hud.a), 1.0);
+  } else {
+    outColor = vid;
+  }
 }
 `;
 
@@ -257,8 +268,21 @@ export class WebGLLensRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
+    // Secondary texture for zero-copy single-pass GPU HUD compositing during export
+    this.hudTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    this._hudW = 0;
+    this._hudH = 0;
+    this._hasHud = false;
+
     this.u = {
       tex: gl.getUniformLocation(prog, "u_tex"),
+      hudTex: gl.getUniformLocation(prog, "u_hudTex"),
+      hasHud: gl.getUniformLocation(prog, "u_hasHud"),
       srcAspect: gl.getUniformLocation(prog, "u_srcAspect"),
       dstAspect: gl.getUniformLocation(prog, "u_dstAspect"),
       lensMode: gl.getUniformLocation(prog, "u_lensMode"),
@@ -270,6 +294,25 @@ export class WebGLLensRenderer {
       autoZoom: gl.getUniformLocation(prog, "u_autoZoom"),
     };
     this.ready = true;
+  }
+
+  updateHudTexture(hudCanvas) {
+    if (!this.ready || !hudCanvas) { this._hasHud = false; return; }
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+    if (this._hudW === hudCanvas.width && this._hudH === hudCanvas.height && this._hudW > 0) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
+      this._hudW = hudCanvas.width;
+      this._hudH = hudCanvas.height;
+    }
+    this._hasHud = true;
+  }
+
+  clearHudTexture() {
+    this._hasHud = false;
   }
 
   render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0, forceUpload = false) {
@@ -334,6 +377,13 @@ export class WebGLLensRenderer {
     const autoZoom = cfg.autoZoom && Math.abs(rollRad) > 0.005 ? computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) : 1.0;
 
     gl.uniform1i(this.u.tex, 0);
+    gl.uniform1i(this.u.hudTex, 1);
+    gl.uniform1i(this.u.hasHud, this._hasHud ? 1 : 0);
+    if (this._hasHud) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+      gl.activeTexture(gl.TEXTURE0);
+    }
     gl.uniform1f(this.u.srcAspect, srcAspect);
     gl.uniform1f(this.u.dstAspect, dstAspect);
     gl.uniform1i(this.u.lensMode, preset.modeInt);
