@@ -3,6 +3,7 @@
 
 import {
   THEMES,
+  buildActiveTheme,
   UNIT_SYSTEMS,
   formatDistance,
   formatTimeMMSS,
@@ -14,6 +15,19 @@ import {
   fitFontSize,
   roundedOrChamferPath,
 } from "./themes.js";
+
+const logoBitmapCache = new Map();
+function getCustomLogoImage(dataUrl) {
+  if (!dataUrl) return null;
+  let rec = logoBitmapCache.get(dataUrl);
+  if (rec) return rec.loaded ? rec.img : null;
+  const img = new Image();
+  rec = { img, loaded: false };
+  logoBitmapCache.set(dataUrl, rec);
+  img.onload = () => { rec.loaded = true; if (tileLoadedCallback) tileLoadedCallback(); };
+  img.src = dataUrl;
+  return null;
+}
 
 // ---- CORS-Safe Cached Map Tile Loader (Local Proxy OR Direct Keyless Esri/OSM for GitHub Pages) ----
 const tileImageCache = new Map();
@@ -190,9 +204,8 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
   const smp = sampleTelemetryAt(telemetry, tSync);
   if (!smp) return;
 
-  const baseTheme = THEMES[state.themeId] || THEMES["redbull-alpine"];
+  const baseTheme = buildActiveTheme(state.themeId, state.customTheme);
   const units = UNIT_SYSTEMS[state.global.unitSystem || "metric"] || UNIT_SYSTEMS.metric;
-  // Direct slider control 0..1 (no Math.max floor hiding slider effect!)
   const snowBoost = Math.max(0, Math.min(1, state.global.snowBoost ?? 0.55));
 
   const renderCtx = {
@@ -217,15 +230,24 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
     const h = Math.max(22, widget.h * canvasH);
     const props = widget.props || {};
     const accent = props.accentColor || baseTheme.accent;
-    const theme = accent === baseTheme.accent ? baseTheme : { ...baseTheme, accent };
+    const textCol = props.textColor || baseTheme.text;
+    const theme = { ...baseTheme, accent, text: textCol };
+    const rotRad = ((Number(props.rotationDeg) || 0) * Math.PI) / 180;
+    const fontScale = Math.max(0.6, Math.min(1.6, Number(props.fontScale) || 1.0));
 
     ctx.save();
     ctx.globalAlpha = (state.global.opacity ?? 1.0) * (widget.opacity ?? 1.0);
-    ctx.translate(x, y);
+    if (Math.abs(rotRad) > 0.001) {
+      ctx.translate(x + w / 2, y + h / 2);
+      ctx.rotate(rotRad);
+      ctx.translate(-w / 2, -h / 2);
+    } else {
+      ctx.translate(x, y);
+    }
 
     const fn = RENDERERS[widget.type];
     if (fn) {
-      fn(ctx, w, h, { ...renderCtx, theme, props, accent });
+      fn(ctx, w, h, { ...renderCtx, theme, props, accent, fontScale });
     }
     ctx.restore();
   }
@@ -1690,7 +1712,7 @@ const RENDERERS = {
     ctx.restore();
   },
 
-  // 20. Custom Title / Location / Live Coordinates Badge
+  // 20. Custom Title / Location / Live Coordinates + Optional Custom Logo Badge
   title_badge(ctx, w, h, rc) {
     const { smp, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
@@ -1698,15 +1720,24 @@ const RENDERERS = {
     clipInsidePlate(ctx, w, h, theme);
 
     const pad = Math.max(8, w * 0.05);
-    const align = props.align || "left";
-    const ax = align === "center" ? w * 0.5 : align === "right" ? w - pad : pad;
+    const logoImg = getCustomLogoImage(props.logoDataUrl);
+    let leftOff = pad;
+    if (logoImg) {
+      const lSz = Math.min(h * 0.72, w * 0.28);
+      ctx.drawImage(logoImg, pad, (h - lSz) / 2, lSz, lSz);
+      leftOff = pad + lSz + 8;
+    }
+
+    const align = logoImg ? "left" : (props.align || "left");
+    const availW = Math.max(24, w - leftOff - pad);
+    const ax = align === "center" ? w * 0.5 : align === "right" ? w - pad : leftOff;
     const titleStr = props.title || "BOÍ TAÜLL";
     const subStr = props.showLiveCoords !== false && smp.lat
       ? `${smp.lat.toFixed(4)}° N, ${smp.lon.toFixed(4)}° E`
       : (props.subtitle || "GOPRO HERO 11");
 
-    const tf = fitFontSize(ctx, titleStr, w - pad * 2, h * 0.34, 9.5, "800", theme.fontDisplay);
-    const sf = fitFontSize(ctx, subStr, w - pad * 2, h * 0.21, 7.5, "700", theme.fontMono);
+    const tf = fitFontSize(ctx, titleStr, availW, h * 0.34, 9.5, "800", theme.fontDisplay);
+    const sf = fitFontSize(ctx, subStr, availW, h * 0.21, 7.5, "700", theme.fontMono);
     drawHaloText(ctx, titleStr, ax, h * 0.34, { color: theme.text, font: `800 ${tf}px ${theme.fontDisplay}`, align, baseline: "middle", halo });
     drawHaloText(ctx, subStr, ax, h * 0.72, { color: theme.accent, font: `700 ${sf}px ${theme.fontMono}`, align, baseline: "middle", halo });
     ctx.restore();

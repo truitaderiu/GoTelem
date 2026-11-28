@@ -1,0 +1,318 @@
+// Real-Time 60fps WebGL2 GoPro 8:7 Digital Lens & 3D Ray-Space Horizon Lock Engine
+// Supports: Wide, SuperView (4:3->16:9), HyperView (8:7->16:9), Linear (Equidistant Fisheye->Pinhole),
+// Linear + Horizon Lock (360° / Leveling using Hero 11 GRAV roll), Aspect Ratios (8:7, 16:9, 9:16, 4:3, 1:1),
+// Digital Zoom, Pan/Tilt reframing, and Automatic Anti-Border Zoom!
+
+const VERT_SRC = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+// Unified single-pass inverse optical mapping shader (zero double-resampling!)
+const FRAG_SRC = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+out vec4 outColor;
+
+uniform sampler2D u_tex;
+uniform float u_srcAspect;     // e.g. 3840/3360 = 1.142857 (8:7)
+uniform float u_dstAspect;     // e.g. 16/9 = 1.7777, 9/16 = 0.5625
+uniform int u_lensMode;        // 0=wide, 1=superview, 2=hyperview, 3=linear, 4=linear_horizon
+uniform float u_zoom;          // >= 1.0
+uniform vec2 u_pan;            // (-1..1, -1..1)
+uniform float u_stretchAlpha;  // dynamic stretch curve intensity (0..0.95)
+uniform float u_fisheyeK;      // Hero 11 fisheye correction strength (0..1.4)
+uniform float u_rollRad;       // Horizon Lock counter-roll angle in radians
+uniform float u_autoZoom;      // computed minimum zoom to avoid black borders on rotation
+
+const float HALF_PI = 1.57079632679;
+
+// Smooth C-infinity sine-blended dynamic stretch (1:1 undistorted center, gentle edge expansion)
+float dynamicStretch(float x, float alpha) {
+  float a = clamp(alpha, 0.0, 0.94);
+  return (1.0 - a) * x + a * sin(HALF_PI * x);
+}
+
+// Map normalized output [-1,1]x[-1,1] to normalized source [-1,1]x[-1,1]
+vec2 mapOptical(vec2 ndc) {
+  float effZoom = max(1.0, u_zoom) * max(1.0, u_autoZoom);
+  vec2 p = ndc;
+
+  // 1. Dynamic Non-Linear Stretch for SuperView (1) & HyperView (2)
+  if (u_lensMode == 1 || u_lensMode == 2) {
+    float alpha = u_stretchAlpha;
+    if (u_dstAspect >= u_srcAspect) {
+      // Landscape SuperView / HyperView: pack full 4:3 or 8:7 height into wider aspect
+      float us = dynamicStretch(p.x, alpha);
+      // SuperView uses central 4:3 vertical crop of 8:7 (ratio 6/7 = 0.8571); HyperView uses full 8:7 (1.0)
+      float vScale = (u_lensMode == 1) ? min(1.0, (u_srcAspect / 1.333333)) : 1.0;
+      float vs = p.y * vScale;
+      vec2 s = vec2(us, vs) / effZoom + u_pan * (1.0 - 1.0 / effZoom + 0.35);
+      return s;
+    } else {
+      // Vertical 9:16 "Vertical SuperView / HyperView": pack extra horizontal 8:7 FOV smoothly!
+      float ratio = u_dstAspect / u_srcAspect;
+      float pack = mix(ratio, 1.0, (u_lensMode == 2) ? 0.55 : 0.35);
+      float us = dynamicStretch(p.x, alpha * 0.65) * pack;
+      float vs = p.y;
+      return vec2(us, vs) / effZoom + u_pan * 0.45;
+    }
+  }
+
+  // 2. Linear (3) & Linear + Horizon Lock (4): 3D Ray-Space Undistortion + Counter-Roll
+  if (u_lensMode == 3 || u_lensMode == 4) {
+    // Isotropic coordinates scaled to destination aspect
+    // Base virtual focal length ~0.92 gives clean ~92deg H linear FOV from 122deg Hero 11 fisheye
+    float fOut = 0.94 * effZoom;
+    float x_iso = p.x * u_dstAspect;
+    float y_iso = p.y;
+
+    // 3D ray in virtual rectilinear output camera frame
+    vec3 ray = normalize(vec3(x_iso / (fOut * max(1.0, u_dstAspect * 0.62)), y_iso / (fOut * max(1.0, u_dstAspect * 0.62)), 1.0));
+
+    // Apply 3D Horizon Lock counter-roll around optical Z axis BEFORE fisheye reprojection
+    if (abs(u_rollRad) > 0.0001) {
+      float c = cos(u_rollRad);
+      float s = sin(u_rollRad);
+      ray.xy = vec2(c * ray.x - s * ray.y, s * ray.x + c * ray.y);
+    }
+
+    // Equidistant fisheye projection matching GoPro Hero 11/12/13 8:7 wide lens (~122deg H)
+    float rho = length(ray.xy);
+    float theta = acos(clamp(ray.z, -1.0, 1.0));
+    float k = clamp(u_fisheyeK, 0.0, 1.4);
+    // Equidistant + subtle GoPro k1/k2 polynomial match
+    float t2 = theta * theta;
+    float thetaD = mix(tan(min(theta, 1.35)), theta * (1.0 - 0.032 * t2 + 0.004 * t2 * t2), k);
+    float scale = (rho > 1e-5) ? (thetaD / rho) : 1.0;
+
+    // Hero 11 8:7 normalized sensor focal length (f_x / (W/2) ~= 0.935)
+    float fIn = 0.935;
+    vec2 sensorIso = ray.xy * scale * fIn;
+    vec2 s = vec2(sensorIso.x / u_srcAspect, sensorIso.y);
+
+    // Apply user pan/tilt
+    s += u_pan * 0.42;
+    return s;
+  }
+
+  // 3. Wide (0): Pure isotropic fisheye slice (1:1 pixel ratio, zero distortion) + optional roll
+  vec2 q = p;
+  if (abs(u_rollRad) > 0.0001) {
+    vec2 iso = vec2(q.x * u_dstAspect, q.y);
+    float c = cos(u_rollRad), s = sin(u_rollRad);
+    iso = vec2(c * iso.x - s * iso.y, s * iso.x + c * iso.y);
+    q = vec2(iso.x / u_dstAspect, iso.y);
+  }
+
+  vec2 s;
+  if (u_dstAspect >= u_srcAspect) {
+    // Wider target (e.g. 8:7 -> 16:9): full width, crop vertical with free vertical tilt headroom!
+    float vFrac = u_srcAspect / u_dstAspect;
+    float maxPanY = max(0.0, 1.0 - vFrac / effZoom);
+    float maxPanX = max(0.0, 1.0 - 1.0 / effZoom);
+    s = vec2(q.x / effZoom + u_pan.x * maxPanX, q.y * (vFrac / effZoom) + u_pan.y * maxPanY);
+  } else {
+    // Taller target (e.g. 8:7 -> 9:16): full height, crop horizontal with free horizontal pan headroom!
+    float hFrac = u_dstAspect / u_srcAspect;
+    float maxPanX = max(0.0, 1.0 - hFrac / effZoom);
+    float maxPanY = max(0.0, 1.0 - 1.0 / effZoom);
+    s = vec2(q.x * (hFrac / effZoom) + u_pan.x * maxPanX, q.y / effZoom + u_pan.y * maxPanY);
+  }
+  return s;
+}
+
+void main() {
+  // WebGL v_uv.y=1 is top of canvas, v_uv.y=0 is bottom; map to NDC +1=top, -1=bottom
+  vec2 ndc = vec2(v_uv.x * 2.0 - 1.0, v_uv.y * 2.0 - 1.0);
+  vec2 srcNdc = mapOptical(ndc);
+  // Video textures have texUv.y=0 at top, texUv.y=1 at bottom
+  vec2 texUv = vec2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
+
+  if (texUv.x < 0.0 || texUv.x > 1.0 || texUv.y < 0.0 || texUv.y > 1.0) {
+    outColor = vec4(0.02, 0.03, 0.05, 1.0);
+    return;
+  }
+  outColor = texture(u_tex, texUv);
+}
+`;
+
+export const LENS_PRESETS = {
+  wide: { id: "wide", modeInt: 0, name_ca: "Wide (Natiu 122°)", name_en: "Wide (Native 122°)", desc_ca: "Retall pur 1:1 del sensor 8:7 sense deformar", stretch: 0.0, fisheyeK: 0.0 },
+  superview: { id: "superview", modeInt: 1, name_ca: "SuperView (4:3→16:9)", name_en: "SuperView (4:3→16:9)", desc_ca: "Estirament dinàmic suau: centre 1:1 natural, vores amples", stretch: 0.58, fisheyeK: 0.0 },
+  hyperview: { id: "hyperview", modeInt: 2, name_ca: "HyperView (8:7→16:9)", name_en: "HyperView (8:7→16:9)", desc_ca: "Tot el FOV vertical del 8:7 dins 16:9 (sensació màxima de velocitat)", stretch: 0.78, fisheyeK: 0.0 },
+  linear: { id: "linear", modeInt: 3, name_ca: "Linear (Sense Fisheye)", name_en: "Linear (No Fisheye)", desc_ca: "Correcció òptica rectilínia perquè l'horitzó i arbres siguin rectes", stretch: 0.0, fisheyeK: 1.0 },
+  linear_horizon: { id: "linear_horizon", modeInt: 4, name_ca: "Linear + Horizon Lock", name_en: "Linear + Horizon Lock", desc_ca: "Correcció Linear + anivellament automàtic 3D amb sensor GRAV", stretch: 0.0, fisheyeK: 1.0 },
+};
+
+export const ASPECT_RATIOS = {
+  original: { id: "original", label: "Original (8:7)", ratio: null },
+  "16:9": { id: "16:9", label: "16:9 YouTube", ratio: 16 / 9 },
+  "9:16": { id: "9:16", label: "9:16 Reels / TikTok", ratio: 9 / 16 },
+  "4:3": { id: "4:3", label: "4:3 Clàssic / FPV", ratio: 4 / 3 },
+  "1:1": { id: "1:1", label: "1:1 Quadrat", ratio: 1.0 },
+};
+
+export const DEFAULT_LENS_CONFIG = {
+  aspect: "original",
+  lens: "wide",
+  zoom: 1.0,
+  panX: 0.0,
+  panY: 0.0,
+  stretchAlpha: 0.78,
+  fisheyeK: 1.0,
+  horizonLockMode: "360", // "360" | "45" | "25"
+  autoZoom: true,
+  rollOffsetDeg: 0.0,
+};
+
+export function isLensPipelineActive(cfg) {
+  if (!cfg) return false;
+  return (
+    cfg.aspect !== "original" ||
+    cfg.lens !== "wide" ||
+    Math.abs((cfg.zoom || 1) - 1) > 0.005 ||
+    Math.abs(cfg.panX || 0) > 0.005 ||
+    Math.abs(cfg.panY || 0) > 0.005 ||
+    Math.abs(cfg.rollOffsetDeg || 0) > 0.1
+  );
+}
+
+// Compute minimum zoom factor to keep rotated rectangle inside source bounds (no black corners!)
+export function computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) {
+  const r = Math.abs(rollRad);
+  if (r < 0.002) return 1.0;
+  const c = Math.abs(Math.cos(r));
+  const s = Math.abs(Math.sin(r));
+  // Inscribed rectangle bounding box in isotropic coordinates
+  const halfW = dstAspect;
+  const halfH = 1.0;
+  const rotW = halfW * c + halfH * s;
+  const rotH = halfW * s + halfH * c;
+  // Compare against unrotated baseline crop inside source
+  const baseW = dstAspect >= srcAspect ? dstAspect : dstAspect;
+  const scaleX = rotW / Math.max(0.1, baseW);
+  const scaleY = rotH / 1.0;
+  return Math.max(1.0, Math.min(2.2, Math.max(scaleX, scaleY)));
+}
+
+export class WebGLLensRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: true, alpha: false });
+    this.ready = false;
+    if (!this.gl) return;
+    this._init();
+  }
+
+  _compile(type, src) {
+    const gl = this.gl;
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error("WebGL2 Lens shader error:", gl.getShaderInfoLog(sh));
+      return null;
+    }
+    return sh;
+  }
+
+  _init() {
+    const gl = this.gl;
+    const vs = this._compile(gl.VERTEX_SHADER, VERT_SRC);
+    const fs = this._compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+    if (!vs || !fs) return;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error("WebGL2 link error:", gl.getProgramInfoLog(prog));
+      return;
+    }
+    this.prog = prog;
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, "a_pos");
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    this.tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+    this.u = {
+      tex: gl.getUniformLocation(prog, "u_tex"),
+      srcAspect: gl.getUniformLocation(prog, "u_srcAspect"),
+      dstAspect: gl.getUniformLocation(prog, "u_dstAspect"),
+      lensMode: gl.getUniformLocation(prog, "u_lensMode"),
+      zoom: gl.getUniformLocation(prog, "u_zoom"),
+      pan: gl.getUniformLocation(prog, "u_pan"),
+      stretchAlpha: gl.getUniformLocation(prog, "u_stretchAlpha"),
+      fisheyeK: gl.getUniformLocation(prog, "u_fisheyeK"),
+      rollRad: gl.getUniformLocation(prog, "u_rollRad"),
+      autoZoom: gl.getUniformLocation(prog, "u_autoZoom"),
+    };
+    this.ready = true;
+  }
+
+  render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0) {
+    if (!this.ready || !sourceEl) return false;
+    // Skip if video has no decoded frame yet
+    if (sourceEl.tagName === "VIDEO" && sourceEl.readyState < 2) return false;
+
+    const gl = this.gl;
+    if (this.canvas.width !== outW || this.canvas.height !== outH) {
+      this.canvas.width = outW;
+      this.canvas.height = outH;
+    }
+
+    gl.viewport(0, 0, outW, outH);
+    gl.useProgram(this.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
+    } catch {
+      return false;
+    }
+
+    const srcAspect = srcW / Math.max(1, srcH);
+    const dstAspect = outW / Math.max(1, outH);
+    const preset = LENS_PRESETS[cfg.lens] || LENS_PRESETS.wide;
+
+    let rollDeg = cfg.rollOffsetDeg || 0;
+    if (cfg.lens === "linear_horizon") {
+      let lockRoll = liveRollDeg;
+      if (cfg.horizonLockMode === "45") lockRoll = Math.max(-45, Math.min(45, lockRoll));
+      else if (cfg.horizonLockMode === "25") lockRoll = Math.max(-25, Math.min(25, lockRoll));
+      rollDeg -= lockRoll;
+    }
+    const rollRad = (rollDeg * Math.PI) / 180;
+    const autoZoom = cfg.autoZoom && Math.abs(rollRad) > 0.005 ? computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) : 1.0;
+
+    gl.uniform1i(this.u.tex, 0);
+    gl.uniform1f(this.u.srcAspect, srcAspect);
+    gl.uniform1f(this.u.dstAspect, dstAspect);
+    gl.uniform1i(this.u.lensMode, preset.modeInt);
+    gl.uniform1f(this.u.zoom, cfg.zoom || 1.0);
+    gl.uniform2f(this.u.pan, cfg.panX || 0.0, -(cfg.panY || 0.0));
+    gl.uniform1f(this.u.stretchAlpha, cfg.stretchAlpha ?? preset.stretch);
+    gl.uniform1f(this.u.fisheyeK, cfg.fisheyeK ?? preset.fisheyeK);
+    gl.uniform1f(this.u.rollRad, rollRad);
+    gl.uniform1f(this.u.autoZoom, autoZoom);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return true;
+  }
+}

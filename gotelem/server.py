@@ -439,6 +439,7 @@ def make_handler(state: GoTelemState):
                         quality=data.get("quality", "high"),
                         codec=data.get("codec", "h264"),
                         frame_codec=data.get("frame_codec", "png"),
+                        lens_cfg=data.get("lens_cfg"),
                     )
                     self._send_json(res)
                     return

@@ -122,7 +122,58 @@ export const THEMES = {
     glow: 10,
     haloStrength: 0.55,
   },
+  custom: {
+    id: "custom",
+    name: "Personalitzat (Custom)",
+    bg: "rgba(12, 18, 30, 0.80)",
+    bgAlt: "rgba(20, 30, 48, 0.65)",
+    border: "rgba(255, 255, 255, 0.22)",
+    accent: "#00D2FF",
+    accent2: "#FF3B5C",
+    accent3: "#FFCC00",
+    text: "#FFFFFF",
+    muted: "rgba(215, 225, 240, 0.75)",
+    good: "#00E676",
+    warn: "#FFB300",
+    danger: "#FF3B5C",
+    fontDisplay: "'Barlow Condensed', 'Inter', sans-serif",
+    fontMono: "'JetBrains Mono', monospace",
+    fontUi: "'Inter', sans-serif",
+    radius: 10,
+    chamfer: 0,
+    reticle: false,
+    accentBar: "left",
+    glow: 0,
+    haloStrength: 0.6,
+  },
 };
+
+export function hexToRgba(hex, alpha = 0.82) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+  if (!m) return `rgba(12, 18, 30, ${alpha})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+export function buildActiveTheme(themeId, customCfg = null) {
+  const base = THEMES[themeId] || THEMES["redbull-alpine"];
+  if (themeId !== "custom" || !customCfg) return base;
+  const corner = customCfg.cornerStyle || "rounded";
+  return {
+    ...base,
+    bg: hexToRgba(customCfg.bgHex || "#0c121e", 0.82),
+    bgAlt: hexToRgba(customCfg.bgHex || "#141e30", 0.65),
+    accent: customCfg.accent || "#00D2FF",
+    accent2: customCfg.accent2 || "#FF3B5C",
+    text: customCfg.text || "#FFFFFF",
+    fontDisplay: customCfg.font || "'Barlow Condensed', sans-serif",
+    fontUi: customCfg.font || "'Inter', sans-serif",
+    radius: corner === "rounded" ? 12 : corner === "chamfer" ? 2 : 0,
+    chamfer: corner === "chamfer" ? 12 : 0,
+    reticle: corner === "reticle",
+    accentBar: customCfg.accentBar || "left",
+  };
+}
 
 export const UNIT_SYSTEMS = {
   metric: {
@@ -322,8 +373,12 @@ export function drawWidgetPlate(ctx, w, h, theme, opts = {}, snowBoost = 0.5) {
   if (backdrop === "floating") return;
 
   const sc = Math.min(w, h) / 200;
-  const radius = theme.radius * Math.max(0.45, Math.min(1.5, sc));
-  const chamfer = theme.chamfer * Math.max(0.45, Math.min(1.5, sc));
+  const radius = opts.borderRadius !== undefined && opts.borderRadius !== null
+    ? Number(opts.borderRadius)
+    : theme.radius * Math.max(0.45, Math.min(1.5, sc));
+  const chamfer = opts.borderRadius !== undefined && opts.borderRadius !== null
+    ? 0
+    : theme.chamfer * Math.max(0.45, Math.min(1.5, sc));
   const accent = opts.accent || theme.accent;
 
   ctx.save();
@@ -333,15 +388,20 @@ export function drawWidgetPlate(ctx, w, h, theme, opts = {}, snowBoost = 0.5) {
     ctx.shadowOffsetY = 2;
   }
   roundedOrChamferPath(ctx, 0, 0, w, h, radius, chamfer);
-  const baseFill = backdrop === "compact" ? theme.bgAlt : theme.bg;
+  const baseFill = opts.bgColor ? hexToRgba(opts.bgColor, backdrop === "compact" ? 0.65 : 0.84) : (backdrop === "compact" ? theme.bgAlt : theme.bg);
   ctx.fillStyle = adjustRgbaAlpha(baseFill, snowBoost);
   ctx.fill();
   ctx.shadowBlur = 0;
   ctx.shadowOffsetY = 0;
 
-  ctx.lineWidth = Math.max(1, (1.1 + snowBoost * 0.9) * Math.max(0.6, sc));
-  ctx.strokeStyle = snowBoost > 0.7 ? "rgba(255,255,255,0.34)" : theme.border;
-  ctx.stroke();
+  const bw = opts.borderWidth !== undefined && opts.borderWidth !== null
+    ? Number(opts.borderWidth)
+    : Math.max(1, (1.1 + snowBoost * 0.9) * Math.max(0.6, sc));
+  if (bw > 0.05) {
+    ctx.lineWidth = bw;
+    ctx.strokeStyle = snowBoost > 0.7 ? "rgba(255,255,255,0.34)" : theme.border;
+    ctx.stroke();
+  }
 
   if (theme.accentBar === "left") {
     ctx.save();

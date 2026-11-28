@@ -5,6 +5,17 @@ import { THEMES, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, 
 import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js";
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
+
+const DEFAULT_CUSTOM_THEME = {
+  bgHex: "#0c121e",
+  accent: "#00D2FF",
+  accent2: "#FF3B5C",
+  text: "#FFFFFF",
+  font: "'Barlow Condensed', sans-serif",
+  cornerStyle: "rounded",
+  accentBar: "left",
+};
 
 const DEFAULT_GLOBAL = {
   unitSystem: "metric",
@@ -41,6 +52,8 @@ const state = {
   proxyStatus: { status: "none", progress: 0 },
 
   themeId: "redbull-alpine",
+  customTheme: { ...DEFAULT_CUSTOM_THEME },
+  lens: { ...DEFAULT_LENS_CONFIG },
   safeArea: "off",
   snapEnabled: true,
   cleanPreview: false,
@@ -71,6 +84,8 @@ const $ = (id) => document.getElementById(id);
 
 const videoEl = $("videoEl");
 const demoBgCanvas = $("demoBgCanvas");
+const lensCanvas = $("lensCanvas");
+const lensRenderer = new WebGLLensRenderer(lensCanvas);
 const hudCanvas = $("hudCanvas");
 const hudCtx = hudCanvas.getContext("2d");
 const timelineCanvas = $("timelineCanvas");
@@ -87,7 +102,7 @@ function showToast(msg) {
 
 // ---- 50-Step Undo / Redo ----
 function snapshotState() {
-  return JSON.stringify({ themeId: state.themeId, widgets: state.widgets, global: state.global });
+  return JSON.stringify({ themeId: state.themeId, widgets: state.widgets, global: state.global, lens: state.lens });
 }
 
 function pushHistory() {
@@ -105,11 +120,11 @@ function applySnapshot(snapStr) {
   state.themeId = data.themeId;
   state.widgets = data.widgets;
   state.global = data.global;
+  if (data.lens) state.lens = { ...DEFAULT_LENS_CONFIG, ...data.lens };
   $("themeSelect").value = state.themeId;
-  renderWidgetHandles();
+  layoutStage();
   renderLeftDock();
   renderInspector();
-  drawCurrentHud();
   updateUndoButtons();
 }
 
@@ -248,13 +263,21 @@ function drawDemoBackdrop(w, h, tSec) {
   ctx.fillText("DEMO WEB · Clica 'Obrir vídeo...' per carregar el teu MP4 GoPro (100% privat)", w * 0.5, h * 0.44);
 }
 
-// ---- Stage Sizing & HUD Drawing ----
+// ---- Stage Sizing, WebGL2 Digital Lenses & HUD Drawing ----
+function getEffectiveStageAspect() {
+  const srcAr = state.videoMeta ? state.videoMeta.width / state.videoMeta.height : 8 / 7;
+  if (state.lens?.aspect && state.lens.aspect !== "original") {
+    return ASPECT_RATIOS[state.lens.aspect]?.ratio || srcAr;
+  }
+  return srcAr;
+}
+
 function layoutStage() {
   const area = $("stageArea");
   const frame = $("stageFrame");
   const banner = $("smartBanner");
   const bannerH = banner && !banner.classList.contains("hidden") ? banner.offsetHeight + 8 : 0;
-  const ar = state.videoMeta ? state.videoMeta.width / state.videoMeta.height : 8 / 7;
+  const ar = getEffectiveStageAspect();
   const maxW = Math.max(240, area.clientWidth - 28);
   const maxH = Math.max(160, area.clientHeight - 74 - bannerH);
 
@@ -280,9 +303,39 @@ function drawCurrentHud() {
   const dpr = hudCanvas.width / Math.max(1, hudCanvas.clientWidth || 1);
   const lw = hudCanvas.width / dpr;
   const lh = hudCanvas.height / dpr;
-  if (state.webMode && !state.browserVideoUrl) {
-    drawDemoBackdrop(Math.round(lw), Math.round(lh), state.currentTime);
+  const isDemo = state.webMode && !state.browserVideoUrl;
+  const lensActive = isLensPipelineActive(state.lens) && lensRenderer.ready;
+
+  if (isDemo) {
+    const srcW = state.videoMeta?.width || 1440;
+    const srcH = state.videoMeta?.height || 1260;
+    drawDemoBackdrop(lensActive ? Math.min(960, srcW) : Math.round(lw), lensActive ? Math.min(840, srcH) : Math.round(lh), state.currentTime);
+  } else {
+    demoBgCanvas.style.display = "none";
+    videoEl.style.display = "block";
   }
+
+  if (lensActive) {
+    const srcEl = isDemo ? demoBgCanvas : videoEl;
+    const srcW = isDemo ? demoBgCanvas.width : (videoEl.videoWidth || state.videoMeta?.width || 3840);
+    const srcH = isDemo ? demoBgCanvas.height : (videoEl.videoHeight || state.videoMeta?.height || 3360);
+    const smp = sampleTelemetryAt(state.telemetry, state.currentTime + (state.global.timeSyncMs || 0) / 1000);
+    const ok = lensRenderer.render(srcEl, Math.round(lw * dpr), Math.round(lh * dpr), srcW, srcH, state.lens, smp?.roll || 0);
+    if (ok) {
+      lensCanvas.style.display = "block";
+      videoEl.style.opacity = "0";
+      if (isDemo) demoBgCanvas.style.opacity = "0";
+    } else {
+      lensCanvas.style.display = "none";
+      videoEl.style.opacity = "1";
+      if (isDemo) demoBgCanvas.style.opacity = "1";
+    }
+  } else {
+    lensCanvas.style.display = "none";
+    videoEl.style.opacity = "1";
+    demoBgCanvas.style.opacity = "1";
+  }
+
   hudCtx.save();
   hudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   renderHudFrame(hudCtx, lw, lh, state, state.currentTime);
@@ -391,7 +444,7 @@ function renderWidgetHandles() {
     if (w.visible === false) continue;
     const cat = getCatalogItem(w.type);
     const box = document.createElement("div");
-    box.className = `widget-box${w.id === state.selectedWidgetId ? " selected" : ""}`;
+    box.className = `widget-box${w.id === state.selectedWidgetId ? " selected" : ""}${w.props?.locked ? " locked" : ""}`;
     box.style.left = `${w.x * 100}%`;
     box.style.top = `${w.y * 100}%`;
     box.style.width = `${w.w * 100}%`;
@@ -400,17 +453,19 @@ function renderWidgetHandles() {
 
     const label = state.lang === "ca" ? (cat?.name_ca || w.type) : (cat?.name_en || w.type);
     box.innerHTML = `
-      <div class="wb-label">${cat?.icon || ""} ${label}</div>
+      <div class="wb-label">${w.props?.locked ? "🔒 " : ""}${cat?.icon || ""} ${label}</div>
+      ${w.props?.locked ? "" : `
       <div class="resize-handle nw" data-handle="nw"></div>
       <div class="resize-handle ne" data-handle="ne"></div>
       <div class="resize-handle sw" data-handle="sw"></div>
-      <div class="resize-handle se" data-handle="se"></div>
+      <div class="resize-handle se" data-handle="se"></div>`}
     `;
 
     box.addEventListener("mousedown", (e) => {
       e.stopPropagation();
       const handle = e.target.dataset.handle;
       selectWidget(w.id);
+      if (w.props?.locked) return;
 
       const fRect = frame.getBoundingClientRect();
       const startMx = e.clientX, startMy = e.clientY;
@@ -523,6 +578,120 @@ function renderLeftDock() {
       }
       container.appendChild(grid);
     }
+    return;
+  }
+
+  if (state.leftTab === "lens") {
+    const L = state.lens;
+    container.innerHTML = `
+      <div class="section-label">
+        <span>📐 Format de Sortida (8:7 Open-Gate)</span>
+        <button id="btnResetLens" class="btn-reset-mini" title="Restablir lent i format originals">↺ Original</button>
+      </div>
+      <div class="aspect-pills" id="lensAspectPills">
+        ${Object.values(ASPECT_RATIOS).map((a) => `
+          <button class="aspect-pill${L.aspect === a.id ? " active" : ""}" data-aspect="${a.id}">${a.label}</button>
+        `).join("")}
+      </div>
+
+      <div class="section-label">🔭 Lent Digital GoPro (WebGL2 60fps)</div>
+      <div id="lensCardsList">
+        ${Object.values(LENS_PRESETS).map((lp) => `
+          <div class="lens-card${L.lens === lp.id ? " active" : ""}" data-lens="${lp.id}">
+            <div class="lc-title">
+              <span>${state.lang === "ca" ? lp.name_ca : lp.name_en}</span>
+              ${L.lens === lp.id ? `<span style="color:var(--accent);font-size:11px;">●</span>` : ""}
+            </div>
+            <div class="lc-desc">${lp.desc_ca}</div>
+          </div>
+        `).join("")}
+      </div>
+
+      <div class="section-label">🎯 Re-enquadrament</div>
+      <div class="prop-group">
+        ${renderRangeRow("lnZoom", "Zoom digital", L.zoom, 1.0, 2.5, 0.05, `${L.zoom.toFixed(2)}×`, "l:zoom", "Apropa l'enquadrament aprofitant la sobreresolució del sensor 8:7.")}
+        ${renderRangeRow("lnPanY", "Inclinació vertical (Tilt)", L.panY, -1, 1, 0.02, `${Math.round(L.panY * 100)}%`, "l:panY", "Desplaça l'enquadrament amunt/avall dins l'alçada extra del sensor 8:7.")}
+        ${renderRangeRow("lnPanX", "Desplaçament lateral (Pan)", L.panX, -1, 1, 0.02, `${Math.round(L.panX * 100)}%`, "l:panX", "Desplaça l'enquadrament esquerra/dreta (molt útil en 9:16 vertical).")}
+
+        <details class="adv-details">
+          <summary>Ajustos òptics avançats</summary>
+          ${(L.lens === "superview" || L.lens === "hyperview")
+            ? renderRangeRow("lnStretch", "Intensitat estirament (α)", L.stretchAlpha, 0.1, 0.92, 0.02, `${Math.round(L.stretchAlpha * 100)}%`, "l:stretchAlpha", "Controla la corba d'estirament dinàmic als extrems (mantenint el centre 1:1).")
+            : ""}
+          ${(L.lens === "linear" || L.lens === "linear_horizon")
+            ? renderRangeRow("lnFishK", "Correcció Fisheye", L.fisheyeK, 0, 1.3, 0.05, `${Math.round(L.fisheyeK * 100)}%`, "l:fisheyeK", "Intensitat de la desdistorsió òptica equidistant GoPro Hero 11.")
+            : ""}
+          ${L.lens === "linear_horizon" ? `
+            <div class="prop-row">
+              <label class="prop-label">Rang Horizon Lock</label>
+              <select id="lnHLock">
+                <option value="360" ${L.horizonLockMode === "360" ? "selected" : ""}>360° Horizon Lock complet</option>
+                <option value="45" ${L.horizonLockMode === "45" ? "selected" : ""}>Horizon Leveling (±45°)</option>
+                <option value="25" ${L.horizonLockMode === "25" ? "selected" : ""}>Horizon Suau (±25°)</option>
+              </select>
+            </div>
+            ${renderBoolRow("lnAutoZoom", "Auto-Zoom anti-vores negres", L.autoZoom !== false)}
+          ` : ""}
+          ${renderRangeRow("lnRollOff", "Rotació manual horitzó", L.rollOffsetDeg, -45, 45, 0.5, `${L.rollOffsetDeg.toFixed(1)}°`, "l:rollOffsetDeg", "Corregeix un suport de casc o pit lleugerament tort.")}
+        </details>
+      </div>
+    `;
+
+    container.querySelectorAll("[data-aspect]").forEach((btn) => {
+      btn.onclick = () => {
+        state.lens.aspect = btn.dataset.aspect;
+        if (state.lens.aspect !== "original") {
+          state.safeArea = "off";
+          $("safeAreaSelect").value = "off";
+        }
+        pushHistory(); layoutStage(); renderLeftDock();
+      };
+    });
+    container.querySelectorAll("[data-lens]").forEach((card) => {
+      card.onclick = () => {
+        const lid = card.dataset.lens;
+        state.lens.lens = lid;
+        const preset = LENS_PRESETS[lid];
+        if (lid === "superview" || lid === "hyperview") {
+          state.lens.stretchAlpha = preset.stretch;
+          if (state.lens.aspect === "original") state.lens.aspect = "16:9";
+        } else if (lid === "linear" || lid === "linear_horizon") {
+          state.lens.fisheyeK = preset.fisheyeK;
+        }
+        pushHistory(); layoutStage(); renderLeftDock();
+        showToast(`Lent: ${preset.name_ca}`);
+      };
+    });
+    $("btnResetLens").onclick = () => {
+      state.lens = { ...DEFAULT_LENS_CONFIG };
+      pushHistory(); layoutStage(); renderLeftDock();
+      showToast("Lent i format restablerts a 8:7 Wide original");
+    };
+    const bindLn = (id, key, fmt) => {
+      const node = $(id);
+      if (!node) return;
+      node.oninput = (e) => {
+        state.lens[key] = Number(e.target.value);
+        const vs = $(`${id}_val`);
+        if (vs) vs.textContent = fmt(state.lens[key]);
+        drawCurrentHud();
+      };
+    };
+    bindLn("lnZoom", "zoom", (v) => `${v.toFixed(2)}×`);
+    bindLn("lnPanY", "panY", (v) => `${Math.round(v * 100)}%`);
+    bindLn("lnPanX", "panX", (v) => `${Math.round(v * 100)}%`);
+    bindLn("lnStretch", "stretchAlpha", (v) => `${Math.round(v * 100)}%`);
+    bindLn("lnFishK", "fisheyeK", (v) => `${Math.round(v * 100)}%`);
+    bindLn("lnRollOff", "rollOffsetDeg", (v) => `${v.toFixed(1)}°`);
+    if ($("lnHLock")) $("lnHLock").onchange = (e) => { state.lens.horizonLockMode = e.target.value; drawCurrentHud(); };
+    if ($("lnAutoZoom")) $("lnAutoZoom").onchange = (e) => { state.lens.autoZoom = e.target.checked; drawCurrentHud(); };
+    container.querySelectorAll("[data-reset]").forEach((btn) => {
+      btn.onclick = () => {
+        const [, key] = btn.dataset.reset.split(":");
+        state.lens[key] = DEFAULT_LENS_CONFIG[key];
+        renderLeftDock(); drawCurrentHud();
+      };
+    });
     return;
   }
 
@@ -733,6 +902,38 @@ function renderInspector() {
         ${renderRangeRow("inpGlobalOp", t(state.lang, "globalOpacity"), state.global.opacity, 0.2, 1, 0.05, `${Math.round(state.global.opacity * 100)}%`, "g:opacity", "Transparència general de tots els widgets.")}
       </div>
 
+      ${state.themeId === "custom" ? `
+      <div class="section-label">
+        <span>🎨 Editor de Tema Personalitzat</span>
+        <button id="btnResetCustomTheme" class="btn-reset-mini">↺ Reset</button>
+      </div>
+      <div class="prop-group">
+        <div class="prop-grid-2">
+          <div class="prop-row-inline"><span>Accent 1</span><input type="color" id="ctAcc1" value="${state.customTheme.accent}" /></div>
+          <div class="prop-row-inline"><span>Accent 2</span><input type="color" id="ctAcc2" value="${state.customTheme.accent2}" /></div>
+          <div class="prop-row-inline"><span>Text</span><input type="color" id="ctText" value="${state.customTheme.text}" /></div>
+          <div class="prop-row-inline"><span>Fons</span><input type="color" id="ctBg" value="${state.customTheme.bgHex}" /></div>
+        </div>
+        <div class="prop-row" style="margin-top:6px;">
+          <label class="prop-label">Tipografia HUD</label>
+          <select id="ctFont">
+            <option value="'Barlow Condensed', sans-serif" ${state.customTheme.font.includes("Barlow") ? "selected" : ""}>Barlow Condensed (Esportiu)</option>
+            <option value="'Inter', sans-serif" ${state.customTheme.font.includes("Inter") ? "selected" : ""}>Inter (Minimal Glass)</option>
+            <option value="'JetBrains Mono', monospace" ${state.customTheme.font.includes("JetBrains") ? "selected" : ""}>JetBrains Mono (Tàctic)</option>
+            <option value="'Space Grotesk', sans-serif" ${state.customTheme.font.includes("Space") ? "selected" : ""}>Space Grotesk (Modern)</option>
+            <option value="'Orbitron', sans-serif" ${state.customTheme.font.includes("Orbitron") ? "selected" : ""}>Orbitron (Futurista)</option>
+          </select>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label">Estil de cantonades</label>
+          <select id="ctCorner">
+            <option value="rounded" ${state.customTheme.cornerStyle === "rounded" ? "selected" : ""}>Arrodonides</option>
+            <option value="chamfer" ${state.customTheme.cornerStyle === "chamfer" ? "selected" : ""}>Xamfrà F1</option>
+            <option value="reticle" ${state.customTheme.cornerStyle === "reticle" ? "selected" : ""}>Retícula Tàctica</option>
+          </select>
+        </div>
+      </div>` : ""}
+
       <div class="section-label">
         <span>${t(state.lang, "gpsRepairTitle")}</span>
         <button id="btnResetAllTech" class="btn-reset-mini" title="Restablir tots els filtres GPS als valors recomanats">↺ Per defecte</button>
@@ -773,6 +974,18 @@ function renderInspector() {
     $("inpTimeSync").oninput = (e) => { state.global.timeSyncMs = Number(e.target.value); $("inpTimeSync_val").textContent = `${state.global.timeSyncMs} ms`; drawCurrentHud(); };
     $("inpSnowBoost").oninput = (e) => { state.global.snowBoost = Number(e.target.value); $("inpSnowBoost_val").textContent = `${Math.round(state.global.snowBoost * 100)}%`; drawCurrentHud(); };
     $("inpGlobalOp").oninput = (e) => { state.global.opacity = Number(e.target.value); $("inpGlobalOp_val").textContent = `${Math.round(state.global.opacity * 100)}%`; drawCurrentHud(); };
+
+    const saveCt = () => {
+      try { localStorage.setItem("gotelem_custom_theme", JSON.stringify(state.customTheme)); } catch {}
+      drawCurrentHud();
+    };
+    if ($("ctAcc1")) $("ctAcc1").oninput = (e) => { state.customTheme.accent = e.target.value; saveCt(); };
+    if ($("ctAcc2")) $("ctAcc2").oninput = (e) => { state.customTheme.accent2 = e.target.value; saveCt(); };
+    if ($("ctText")) $("ctText").oninput = (e) => { state.customTheme.text = e.target.value; saveCt(); };
+    if ($("ctBg")) $("ctBg").oninput = (e) => { state.customTheme.bgHex = e.target.value; saveCt(); };
+    if ($("ctFont")) $("ctFont").onchange = (e) => { state.customTheme.font = e.target.value; saveCt(); };
+    if ($("ctCorner")) $("ctCorner").onchange = (e) => { state.customTheme.cornerStyle = e.target.value; saveCt(); };
+    if ($("btnResetCustomTheme")) $("btnResetCustomTheme").onclick = () => { state.customTheme = { ...DEFAULT_CUSTOM_THEME }; saveCt(); renderInspector(); };
 
     const onFilterChange = debounce(() => reloadTelemetryWithFilters(), 140);
     $("inpMinFix").onchange = (e) => { state.filters.min_fix = Number(e.target.value); reloadTelemetryWithFilters(); };
@@ -1063,6 +1276,13 @@ function renderInspector() {
       advHtml = `
         <div class="prop-row"><label class="prop-label">Alineació</label>
           <select id="wpAlign"><option value="left" ${(p.align || "left") === "left" ? "selected" : ""}>Esquerra</option><option value="center" ${p.align === "center" ? "selected" : ""}>Centrat</option><option value="right" ${p.align === "right" ? "selected" : ""}>Dreta</option></select>
+        </div>
+        <div class="prop-row">
+          <label class="prop-label">Logotip personalitzat (PNG/SVG)</label>
+          <div class="prop-grid-2">
+            <button id="btnUploadLogo" class="btn btn-sm">🖼️ Pujar Logo</button>
+            <button id="btnClearLogo" class="btn btn-sm" ${p.logoDataUrl ? "" : "disabled"}>✕ Treure</button>
+          </div>
         </div>`;
       break;
   }
@@ -1095,13 +1315,27 @@ function renderInspector() {
           </select>
         </div>
         ${renderRangeRow("wpOpacity", "Opacitat widget", w.opacity ?? 1, 0.15, 1, 0.05, `${Math.round((w.opacity ?? 1) * 100)}%`)}
+        ${renderRangeRow("wpRot", "Rotació", p.rotationDeg || 0, -45, 45, 1, `${p.rotationDeg || 0}°`)}
+        <div class="prop-grid-2">
+          ${renderRangeRow("wpRadius", "Cantonades", p.borderRadius ?? theme.radius, 0, 24, 1, `${p.borderRadius ?? theme.radius}px`)}
+          ${renderRangeRow("wpBorderW", "Vora", p.borderWidth ?? 1.5, 0, 4, 0.5, `${p.borderWidth ?? 1.5}px`)}
+        </div>
         <div class="prop-row-inline">
-          <span class="prop-label">Color d'Accent</span>
-          <div style="display:flex;gap:6px;align-items:center;">
+          <span class="prop-label">Accent</span>
+          <div style="display:flex;gap:5px;align-items:center;">
             <input type="color" id="wpAccent" value="${p.accentColor || theme.accent}" />
-            <button id="btnResetAccent" class="btn btn-sm">Tema</button>
+            <button id="btnResetAccent" class="btn-reset-mini">↺</button>
           </div>
         </div>
+        <div class="prop-row-inline">
+          <span class="prop-label">Text / Fons</span>
+          <div style="display:flex;gap:5px;align-items:center;">
+            <input type="color" id="wpTextCol" title="Color de text" value="${p.textColor || "#ffffff"}" />
+            <input type="color" id="wpBgCol" title="Color de fons" value="${p.bgColor || "#0c121e"}" />
+            <button id="btnResetColors" class="btn-reset-mini" title="Restablir colors del tema">↺</button>
+          </div>
+        </div>
+        ${renderBoolRow("wpLocked", "🔒 Bloquejar posició al vídeo", Boolean(p.locked))}
       </details>
     </div>
 
@@ -1136,8 +1370,28 @@ function renderInspector() {
   $("wpH").onchange = (e) => { w.h = Math.max(0.03, Math.min(1, Number(e.target.value) / 100)); if (w.y + w.h > 1) w.y = Math.max(0, 1 - w.h); pushHistory(); syncBox(); renderInspector(); };
   $("wpBackdrop").onchange = (e) => { p.backdrop = e.target.value; pushHistory(); drawCurrentHud(); };
   $("wpOpacity").oninput = (e) => { w.opacity = Number(e.target.value); $("wpOpacity_val").textContent = `${Math.round(w.opacity * 100)}%`; drawCurrentHud(); };
+  $("wpRot").oninput = (e) => { p.rotationDeg = Number(e.target.value); $("wpRot_val").textContent = `${p.rotationDeg}°`; drawCurrentHud(); };
+  $("wpRadius").oninput = (e) => { p.borderRadius = Number(e.target.value); $("wpRadius_val").textContent = `${p.borderRadius}px`; drawCurrentHud(); };
+  $("wpBorderW").oninput = (e) => { p.borderWidth = Number(e.target.value); $("wpBorderW_val").textContent = `${p.borderWidth}px`; drawCurrentHud(); };
   $("wpAccent").oninput = (e) => { p.accentColor = e.target.value; drawCurrentHud(); };
+  $("wpTextCol").oninput = (e) => { p.textColor = e.target.value; drawCurrentHud(); };
+  $("wpBgCol").oninput = (e) => { p.bgColor = e.target.value; drawCurrentHud(); };
   $("btnResetAccent").onclick = () => { delete p.accentColor; pushHistory(); renderInspector(); drawCurrentHud(); };
+  $("btnResetColors").onclick = () => { delete p.textColor; delete p.bgColor; pushHistory(); renderInspector(); drawCurrentHud(); };
+  $("wpLocked").onchange = (e) => { p.locked = e.target.checked; pushHistory(); renderWidgetHandles(); };
+  if ($("btnUploadLogo")) $("btnUploadLogo").onclick = () => {
+    const inp = $("logoFileInput");
+    inp.onchange = (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { p.logoDataUrl = reader.result; pushHistory(); renderInspector(); drawCurrentHud(); showToast("Logotip carregat!"); };
+      reader.readAsDataURL(f);
+      inp.value = "";
+    };
+    inp.click();
+  };
+  if ($("btnClearLogo")) $("btnClearLogo").onclick = () => { delete p.logoDataUrl; pushHistory(); renderInspector(); drawCurrentHud(); };
   $("btnResetWidget").onclick = () => {
     w.w = cat?.defW || 0.2; w.h = cat?.defH || 0.16; w.opacity = 1.0;
     w.props = { ...(cat?.defProps || {}) };
@@ -1612,9 +1866,11 @@ function refreshGpsLabUI() {
 // ---- Export Video (GPU FFmpeg in Local Mode | Browser Canvas WebM in Static Web Mode) ----
 function openExportModal() {
   if (!state.videoMeta) return;
-  if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
+  if (state.lens.aspect !== "original") $("expAspect").value = state.lens.aspect;
+  else if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
   const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
-  const enc = state.webMode ? "Navegador WebM (per 4K NVENC executa start_gotelem.bat local)" : (state.serverInfo?.encoder?.label || "FFmpeg");
+  const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
+  const enc = state.webMode ? `Navegador WebM · ${lensTag}` : `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${lensTag}`;
   $("expSummaryInfo").textContent = `Tram: ${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
   $("exportProgressBox").style.display = "none";
   $("exportDoneBox").style.display = "none";
@@ -1636,10 +1892,31 @@ async function runBrowserWebmExport() {
 
   try {
     await prewarmMapTiles(state.widgets, state.telemetry);
-    const outW = 1280, outH = Math.round((1280 * state.videoMeta.height) / state.videoMeta.width);
+    const ar = getEffectiveStageAspect();
+    let outW, outH;
+    if (ar >= 1) { outW = 1280; outH = Math.max(2, Math.round(1280 / ar) & ~1); }
+    else { outH = 1280; outW = Math.max(2, Math.round(1280 * ar) & ~1); }
     const canvas = document.createElement("canvas");
     canvas.width = outW; canvas.height = outH;
     const ctx = canvas.getContext("2d");
+    const hudC = document.createElement("canvas");
+    hudC.width = outW; hudC.height = outH;
+    const hudCctx = hudC.getContext("2d");
+    const useLens = isLensPipelineActive(state.lens) && lensRenderer.ready;
+
+    const drawCompositeFrame = (srcEl, srcW, srcH, ft) => {
+      if (useLens) {
+        const smp = sampleTelemetryAt(state.telemetry, ft + (state.global.timeSyncMs || 0) / 1000);
+        const ok = lensRenderer.render(srcEl, outW, outH, srcW, srcH, state.lens, smp?.roll || 0);
+        if (ok) ctx.drawImage(lensCanvas, 0, 0, outW, outH);
+        else ctx.drawImage(srcEl, 0, 0, outW, outH);
+      } else {
+        ctx.drawImage(srcEl, 0, 0, outW, outH);
+      }
+      hudCctx.clearRect(0, 0, outW, outH);
+      renderHudFrame(hudCctx, outW, outH, state, ft);
+      ctx.drawImage(hudC, 0, 0);
+    };
 
     const stream = canvas.captureStream(30);
     const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm";
@@ -1660,11 +1937,7 @@ async function runBrowserWebmExport() {
       await new Promise((resolve) => {
         const loop = () => {
           if (state.exportCancelled || videoEl.currentTime >= tEnd || videoEl.ended) { videoEl.pause(); resolve(); return; }
-          ctx.drawImage(videoEl, 0, 0, outW, outH);
-          const hudC = document.createElement("canvas");
-          hudC.width = outW; hudC.height = outH;
-          renderHudFrame(hudC.getContext("2d"), outW, outH, state, videoEl.currentTime);
-          ctx.drawImage(hudC, 0, 0);
+          drawCompositeFrame(videoEl, videoEl.videoWidth || state.videoMeta.width, videoEl.videoHeight || state.videoMeta.height, videoEl.currentTime);
           const pct = Math.min(99, Math.round(((videoEl.currentTime - tStart) / dur) * 100));
           $("expPctText").textContent = `${pct}%`;
           $("expProgressFill").style.width = `${pct}%`;
@@ -1674,18 +1947,16 @@ async function runBrowserWebmExport() {
         requestAnimationFrame(loop);
       });
     } else {
-      // Demo mode fast 5s preview clip
+      // Demo mode fast 8s preview clip
       const demoDur = Math.min(dur, 8);
       const frames = Math.round(demoDur * 25);
+      const srcW = useLens ? 960 : outW;
+      const srcH = useLens ? 840 : outH;
       for (let i = 0; i < frames; i++) {
         if (state.exportCancelled) break;
         const ft = tStart + i / 25;
-        drawDemoBackdrop(outW, outH, ft);
-        ctx.drawImage(demoBgCanvas, 0, 0, outW, outH);
-        const hudC = document.createElement("canvas");
-        hudC.width = outW; hudC.height = outH;
-        renderHudFrame(hudC.getContext("2d"), outW, outH, state, ft);
-        ctx.drawImage(hudC, 0, 0);
+        drawDemoBackdrop(srcW, srcH, ft);
+        drawCompositeFrame(demoBgCanvas, srcW, srcH, ft);
         const pct = Math.round(((i + 1) / frames) * 100);
         $("expPctText").textContent = `${pct}%`;
         $("expProgressFill").style.width = `${pct}%`;
@@ -1713,6 +1984,7 @@ async function runBrowserWebmExport() {
     state.exporting = false;
     $("btnStartExport").disabled = false;
     $("btnCancelExport").style.display = "none";
+    layoutStage();
   }
 }
 
@@ -1747,6 +2019,7 @@ async function runVideoExport() {
       quality: $("expQuality").value,
       codec: $("expCodec").value,
       frame_codec: "png",
+      lens_cfg: state.lens,
     };
     const startResp = await fetch("/api/export/start", {
       method: "POST",
@@ -1761,7 +2034,8 @@ async function runVideoExport() {
     expCanvas.width = session.width; expCanvas.height = session.height;
     const expCtx = expCanvas.getContext("2d");
 
-    const crop = getAspectCropRect(aspect);
+    // Only remap widget coords if stage was still in 8:7 original while exporting cropped aspect
+    const crop = state.lens.aspect === "original" ? getAspectCropRect(aspect) : { x: 0, y: 0, w: 1, h: 1 };
     const remappedWidgets = state.widgets.map((w) => ({
       ...w,
       x: (w.x - crop.x) / crop.w,
@@ -1880,6 +2154,7 @@ function bindEvents() {
   $("btnUndo").onclick = undo;
   $("btnRedo").onclick = redo;
   $("btnGpsHealth").onclick = openGpsDiffLab;
+  if ($("btnVersionHistory")) $("btnVersionHistory").onclick = () => $("versionModal").classList.add("open");
 
   // Data Export Dropdown (works in BOTH Local Server & GitHub Pages Web Mode!)
   const dd = $("dataExportDropdown");
@@ -2019,6 +2294,10 @@ function populateVideoDropdown(videos, selectedPath = null) {
 
 // ---- Boot Studio (Auto-detect Local Python Server vs Static GitHub Pages Web Mode!) ----
 async function init() {
+  try {
+    const savedCt = JSON.parse(localStorage.getItem("gotelem_custom_theme") || "null");
+    if (savedCt) state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...savedCt };
+  } catch {}
   bindEvents();
   setupVideoSyncLoop();
   setTileLoadedCallback(() => drawCurrentHud());

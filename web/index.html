@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>GoTelem Studio — Open Source GoPro Telemetry Overlay</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230099ff'/%3E%3Ctext x='16' y='22' text-anchor='middle' fill='%2304101f' font-family='sans-serif' font-weight='900' font-size='16'%3EGT%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
@@ -12,15 +12,16 @@
 </head>
 <body>
   <input type="file" id="browserFileInput" accept="video/mp4,video/quicktime,.mp4,.MP4,.mov,.MOV" style="display:none;" />
+  <input type="file" id="logoFileInput" accept="image/png,image/svg+xml,image/jpeg,image/webp" style="display:none;" />
   <div class="studio-shell">
 
     <!-- TOP BAR -->
     <header class="topbar">
       <div class="topbar-group">
         <div class="brand">
-          <div class="brand-badge">GT</div>
+          <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <span class="sub">OPEN STUDIO</span>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.0</button>
         </div>
 
         <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
@@ -65,10 +66,11 @@
       </div>
     </header>
 
-    <!-- LEFT DOCK: WIDGETS / PRESETS / MOMENTS -->
+    <!-- LEFT DOCK: WIDGETS / LENT 8:7 / PRESETS / MOMENTS -->
     <aside class="left-dock">
       <div class="dock-tabs">
         <button class="dock-tab active" data-tab="widgets" data-i18n="tabWidgets">Widgets</button>
+        <button class="dock-tab" data-tab="lens">Lent 8:7</button>
         <button class="dock-tab" data-tab="presets" data-i18n="tabPresets">Plantilles</button>
         <button class="dock-tab" data-tab="moments" data-i18n="tabMoments">Moments</button>
       </div>
@@ -86,6 +88,7 @@
       <div class="stage-frame" id="stageFrame">
         <canvas id="demoBgCanvas" style="position:absolute;inset:0;width:100%;height:100%;display:none;"></canvas>
         <video id="videoEl" playsinline preload="metadata"></video>
+        <canvas id="lensCanvas" style="position:absolute;inset:0;width:100%;height:100%;display:none;"></canvas>
         <canvas id="hudCanvas"></canvas>
         <div class="editor-chrome" id="editorChrome">
           <div class="safe-mask-layer" id="safeMaskLayer"></div>
@@ -300,6 +303,38 @@
       <div class="modal-foot">
         <button id="btnCancelExport" class="btn btn-danger" style="display:none;" data-i18n="cancelExport">Cancel·lar</button>
         <button id="btnStartExport" class="btn btn-primary" data-i18n="startExport">Iniciar Exportació</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: VERSION HISTORY & QUICK GUIDE (Aritmètic style) -->
+  <div class="modal-backdrop" id="versionModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>🚀 GoTelem Studio — Novetats i Guia Ràpida</span>
+        <button class="btn btn-sm btn-icon" data-close-modal="versionModal">✕</button>
+      </div>
+      <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.0 — Lents Digitals 8:7 (WebGL2) i Customització Total</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>Motor de Lents Digitals 8:7 en temps real (WebGL2 60fps):</b> canvia entre <code>8:7</code>, <code>16:9</code>, <code>9:16</code>, <code>4:3</code> i <code>1:1</code> amb <b>Wide</b>, <b>SuperView</b>, <b>HyperView</b>, <b>Linear</b> (correcció fisheye) i <b>Linear + Horizon Lock 360°</b> (sensor <code>GRAV</code>) + exportació LUT a FFmpeg GPU.</li>
+            <li><b>Customització profunda als 20 widgets:</b> color de text/fons/accent, rotació, cantonades, vora, bloqueig 🔒, logotip PNG/SVG personalitzat, cronòmetre amb timestamp d'inici/final i rellotge GPS UTC real.</li>
+            <li><b>Tema Personalitzat (Custom)</b> amb colors i tipografia propis (inspirat en Aritmètic).</li>
+            <li><b>Mode Web Autònom (GitHub Pages):</b> llegeix MP4 GoPro directament al navegador sense pujar res a cap servidor.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v1.0 — Llançament Inicial</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li>Extractor MP4/GPMF natiu sense RAM (<code>GPS9</code>, <code>ACCL</code>, <code>GRAV</code>, <code>CORI</code>, <code>ISOE</code>, <code>SHUT</code>, <code>TMPC</code>, <code>SCEN</code>).</li>
+            <li>Laboratori Visual de Reparació GPS (Abans vs Després), Detector automàtic de Salts/Airtime i Moments Clau.</li>
+            <li>Exportació GPU NVENC (MP4, WebM Alpha, ProRes 4444) + 6 formats de dades (<code>GPX</code>, <code>CSV</code>, <code>JSON</code>, <code>GeoJSON</code>, <code>KML</code>, <code>MGJSON</code>).</li>
+          </ul>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" data-close-modal="versionModal">Entesos</button>
       </div>
     </div>
   </div>

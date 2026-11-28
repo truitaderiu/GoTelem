@@ -307,6 +307,7 @@ class ExportManager:
         quality: str = "high",
         codec: str = "h264",
         frame_codec: str = "png",
+        lens_cfg: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         meta = probe_video(src_path)
         dur = meta["duration_s"]
@@ -322,6 +323,26 @@ class ExportManager:
         hw = detect_hardware_encoder()
 
         in_vcodec = "webp" if frame_codec == "webp" else "png"
+
+        # Determine whether optical Digital Lens LUT remap is active
+        use_lens_lut = False
+        xmap_path = ymap_path = None
+        if mode == "mp4" and lens_cfg:
+            l_name = str(lens_cfg.get("lens", "wide"))
+            l_zoom = float(lens_cfg.get("zoom", 1.0))
+            l_px = float(lens_cfg.get("panX", 0.0))
+            l_py = float(lens_cfg.get("panY", 0.0))
+            l_roll = float(lens_cfg.get("rollOffsetDeg", 0.0))
+            if l_name != "wide" or abs(l_zoom - 1.0) > 0.01 or abs(l_px) > 0.01 or abs(l_py) > 0.01 or abs(l_roll) > 0.2:
+                try:
+                    from .lens_export import generate_lens_lut_pair
+                    xmap_path, ymap_path = generate_lens_lut_pair(
+                        self.exports_dir.parent / ".gotelem_cache",
+                        meta["width"], meta["height"], out_w, out_h, lens_cfg,
+                    )
+                    use_lens_lut = True
+                except Exception:
+                    use_lens_lut = False
 
         if mode == "alpha_webm":
             out_name = f"{stem}_overlay_alpha_{stamp}.webm"
@@ -364,7 +385,7 @@ class ExportManager:
             out_name = f"{stem}_gotelem_{stamp}.mp4"
             out_path = self.exports_dir / out_name
             cmd = ["ffmpeg", "-y", "-v", "error"]
-            if hw["hwaccel"] == "cuda":
+            if hw["hwaccel"] == "cuda" and not use_lens_lut:
                 cmd += ["-hwaccel", "cuda"]
             if t_start > 0.01:
                 cmd += ["-ss", f"{t_start:.3f}"]
@@ -374,7 +395,10 @@ class ExportManager:
                 "-i", "pipe:0",
             ]
 
-            if base_vf:
+            if use_lens_lut and xmap_path and ymap_path:
+                cmd += ["-i", str(xmap_path), "-i", str(ymap_path)]
+                fc = "[0:v][2:v][3:v]remap=format=color[reframed];[reframed][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
+            elif base_vf:
                 fc = f"[0:v]{base_vf}[base];[base][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
             else:
                 fc = "[0:v][1:v]overlay=0:0:shortest=1:eof_action=repeat[outv]"
