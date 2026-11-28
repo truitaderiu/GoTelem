@@ -334,18 +334,19 @@ async function selectDecoderConfig(videoTrack) {
   return null;
 }
 
-// ---- Probe Best Supported Hardware WebCodecs Encoder Config (High-Bitrate Quality First!) ----
+// Calibrated VBR bitrate target: razor-sharp 4K snow without blowing up to 6 GB!
+// 4K30 Ultra ~52 Mbps (~2.0 GB/5m), High ~34 Mbps (~1.3 GB/5m), Medium ~20 Mbps (~0.8 GB/5m)
+// 4K60 Ultra ~72 Mbps (~2.8 GB/5m), High ~48 Mbps (~1.9 GB/5m), Medium ~28 Mbps (~1.1 GB/5m)
+export function computeTargetBitrateBps(w, h, fps, quality = "high") {
+  const areaScale = Math.max(0.16, (w * h) / (3840 * 2160));
+  const fpsScale = fps >= 50 ? 1.38 : 1.0;
+  const base4k30 = quality === "ultra" ? 52_000_000 : quality === "high" ? 34_000_000 : 20_000_000;
+  return Math.max(5_000_000, Math.min(85_000_000, Math.round(base4k30 * areaScale * fpsScale)));
+}
+
+// ---- Probe Best Supported Hardware WebCodecs Encoder Config (Crisp Quality + Controlled File Size!) ----
 export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec) {
   if (typeof VideoEncoder === "undefined") return null;
-
-  // High-action outdoor/snow bitrates scaled cleanly by pixel area & fps (4K30 Ultra ~95 Mbps, High ~58 Mbps, Med ~32 Mbps)
-  const areaScale = (w, h) => Math.max(0.18, (w * h) / (3840 * 2160));
-  const fpsScale = fps >= 50 ? 1.35 : 1.0;
-  const base4k30 = quality === "ultra" ? 95_000_000 : quality === "high" ? 58_000_000 : 32_000_000;
-  const calcBitrate = (w, h) => Math.max(8_000_000, Math.min(130_000_000, Math.round(base4k30 * areaScale(w, h) * fpsScale)));
-
-  // Constant-QP quantizer targets (like FFmpeg CRF/CQ: lower = sharper detail on snow & trees!)
-  const targetQp = quality === "ultra" ? 17 : quality === "high" ? 21 : 26;
 
   const h264Candidates = [
     "avc1.640034", // High L5.2 (4K60)
@@ -361,28 +362,27 @@ export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec
     ? [...hevcCandidates, ...h264Candidates]
     : [...h264Candidates, ...hevcCandidates];
 
-  // ALWAYS prioritize latencyMode: "quality" (NEVER "realtime" WebRTC mode which crushes 4K snow to ~7 Mbps!)
-  // and bitrateMode: "quantizer" (constant sharp quality) or "variable" (high VBR bitrate).
+  // ALWAYS prioritize latencyMode: "quality" + bitrateMode: "variable" (VBR)!
+  // Avoids BOTH WebRTC realtime 7.5 Mbps starvation AND uncapped QP 17 155 Mbps (6 GB!) file bloat.
   const scales = [1.0, 0.85, 0.75, 0.5];
   for (const sc of scales) {
     const w = Math.max(2, Math.round(reqW * sc) & ~1);
     const h = Math.max(2, Math.round(reqH * sc) & ~1);
-    const bitrate = calcBitrate(w, h);
+    const bitrate = computeTargetBitrateBps(w, h, fps, quality);
     for (const hwMode of ["prefer-hardware", "no-preference"]) {
       for (const latencyMode of ["quality", "realtime"]) {
-        for (const bitrateMode of ["quantizer", "variable", "constant"]) {
+        for (const bitrateMode of ["variable", "constant"]) {
           for (const codec of codecOrder) {
             const isAvc = codec.startsWith("avc1");
-            if (bitrateMode === "quantizer" && !isAvc) continue;
             const cfg = {
               codec,
               width: w,
               height: h,
               framerate: fps,
+              bitrate,
               hardwareAcceleration: hwMode,
               latencyMode,
               bitrateMode,
-              ...(bitrateMode === "quantizer" ? {} : { bitrate }),
               ...(isAvc ? { avc: { format: "avc" } } : {}),
             };
             try {
@@ -396,7 +396,8 @@ export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec
                   hwMode,
                   latencyMode,
                   bitrateMode,
-                  quantizer: bitrateMode === "quantizer" ? targetQp : null,
+                  bitrate,
+                  quantizer: null,
                 };
               }
             } catch {}
@@ -513,12 +514,10 @@ export async function exportVideoInBrowser({
   encoder.configure(encConfig);
 
   const frameDurUs = Math.round(1_000_000 / outFps);
-  // 1-second GOP (like native GoPro) prevents macroblock drift on high-speed snow footage & makes scrubbing instant!
-  const keyInterval = outFps;
+  // 2-second GOP balances crisp snow detail with compact file size (avoids 6 GB keyframe bloat!)
+  const keyInterval = outFps * 2;
   let lastHudBucket = -1;
-  const encodeExtraOpts = (quantizer !== null && chosenCodec.startsWith("avc1"))
-    ? { avc: { quantizer } }
-    : {};
+  const encodeExtraOpts = {};
 
   const renderCompositeAndEncode = async (srcDrawable, sw, sh, tVideoSec, frameIdx) => {
     if (encoderError) throw encoderError;

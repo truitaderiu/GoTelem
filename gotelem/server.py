@@ -258,11 +258,19 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "2.3.0",
+                        "version": "2.4.0",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),
                     })
+                    return
+
+                if path == "/api/pistes":
+                    s = float(qs.get("s", ["0"])[0])
+                    w = float(qs.get("w", ["0"])[0])
+                    n = float(qs.get("n", ["0"])[0])
+                    e = float(qs.get("e", ["0"])[0])
+                    self._serve_osm_pistes(s, w, n, e)
                     return
 
                 if path == "/api/videos":
@@ -488,6 +496,47 @@ def make_handler(state: GoTelemState):
                 pass
             except Exception as exc:
                 self._send_error_json(str(exc), status=500)
+
+        def _serve_osm_pistes(self, s: float, w: float, n: float, e: float) -> None:
+            pistes_dir = state.cache_dir / "pistes"
+            pistes_dir.mkdir(parents=True, exist_ok=True)
+            key = f"{s:.3f}_{w:.3f}_{n:.3f}_{e:.3f}"
+            cache_file = pistes_dir / f"osm_{key}.json"
+            if cache_file.exists():
+                try:
+                    self._send_json(json.loads(cache_file.read_text(encoding="utf-8")))
+                    return
+                except Exception:
+                    pass
+
+            query = f'[out:json][timeout:12];way["piste:type"="downhill"]({s},{w},{n},{e});out body geom;'
+            payload = ("data=" + urllib.parse.quote(query)).encode("utf-8")
+            mirrors = [
+                "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+                "https://overpass-api.de/api/interpreter",
+                "https://overpass.kumi.systems/api/interpreter",
+                "https://overpass.private.coffee/api/interpreter",
+            ]
+            for url in mirrors:
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        data=payload,
+                        headers={
+                            "User-Agent": "GoTelemStudio/2.4 (+https://github.com/truitaderiu/GoTelem)",
+                            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data.get("elements"), list):
+                        out = {"elements": data["elements"], "source": url}
+                        cache_file.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+                        self._send_json(out)
+                        return
+                except Exception:
+                    continue
+            self._send_json({"elements": [], "source": "unavailable"})
 
         def _serve_map_tile(self, style: str, z: int, x: int, y: int) -> None:
             tmpl = TILE_PROVIDERS.get(style)

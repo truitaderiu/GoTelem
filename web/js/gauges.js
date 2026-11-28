@@ -15,6 +15,7 @@ import {
   fitFontSize,
   roundedOrChamferPath,
 } from "./themes.js";
+import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js";
 
 const logoBitmapCache = new Map();
 function getCustomLogoImage(dataUrl) {
@@ -173,6 +174,7 @@ export const WIDGET_CATALOG = [
   { type: "vsi_gauge", cat: "catNav", icon: "↕️", name_ca: "Velocitat Vertical", name_en: "Vertical Speed VSI", defW: 0.11, defH: 0.28, defProps: { maxVsi: 15, unitMode: "ms", backdrop: "card" } },
   { type: "odometer", cat: "catNav", icon: "📏", name_ca: "Distància i Desnivell", name_en: "Distance & Drop", defW: 0.25, defH: 0.11, defProps: { showDist: true, showDeltaAlt: true, showAlt: true, backdrop: "card" } },
   { type: "compass_tape", cat: "catNav", icon: "🧭", name_ca: "Brúixola Aèria", name_en: "Compass Tape", defW: 0.38, defH: 0.085, defProps: { fovDegrees: 120, showDegrees: true, showCardinals: true, backdrop: "card" } },
+  { type: "ski_piste", cat: "catNav", icon: "🎿", name_ca: "Pista d'Esquí (Beta)", name_en: "Ski Piste Sign (Beta)", defW: 0.25, defH: 0.105, defProps: { showDifficulty: true, showRef: true, minHoldSec: 4.0, offPisteLabel: "FORA PISTA", manualName: "", backdrop: "card" } },
 
   // C. Dynamics, Carving & G-Force
   { type: "gforce_ball", cat: "catDynamics", icon: "🎯", name_ca: "Bola Forces G (2D)", name_en: "2D G-Force Ball", defW: 0.21, defH: 0.26, defProps: { maxG: 2.0, trailSec: 1.2, showPeak: true, showCrosshair: true, backdrop: "card" } },
@@ -207,7 +209,7 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
   const smp = sampleTelemetryAt(telemetry, tSync);
   if (!smp) return;
 
-  const baseTheme = buildActiveTheme(state.themeId, state.customTheme);
+  const baseTheme = buildActiveTheme(state.themeId, state.customTheme, state.global);
   const units = UNIT_SYSTEMS[state.global.unitSystem || "metric"] || UNIT_SYSTEMS.metric;
   const snowBoost = Math.max(0, Math.min(1, state.global.snowBoost ?? 0.55));
 
@@ -220,6 +222,8 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
     trimEnd: state.trimEnd || telemetry.duration_s || 0,
     units,
     unitSystem: state.global.unitSystem || "metric",
+    lang: state.lang || "ca",
+    pistesLoading: Boolean(state.pistesLoading),
     halo: snowBoost,
     snowBoost,
     theme: baseTheme,
@@ -1615,7 +1619,7 @@ const RENDERERS = {
     ctx.restore();
   },
 
-  // 17. GoPro Camera Metadata Pill
+  // 17. GoPro Camera Metadata Pill (with crisp custom-drawn vector GPS signal bars!)
   camera_meta(ctx, w, h, rc) {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
@@ -1623,24 +1627,137 @@ const RENDERERS = {
     clipInsidePlate(ctx, w, h, theme);
 
     const shutterStr = smp.shutter > 0 ? `1/${Math.round(1 / smp.shutter)}` : "--";
-    const gpsBars = smp.fix >= 3 && smp.dop <= 3.5 ? "▂▄▆█" : smp.fix >= 3 && smp.dop <= 6 ? "▂▄▆" : "▂▄";
-    const items = [];
-    if (props.showModel !== false) items.push(telemetry.camera_model || "GOPRO");
-    if (props.showIso !== false) items.push(`ISO ${smp.iso || "--"}`);
-    if (props.showShutter !== false) items.push(shutterStr);
-    if (props.showTemp !== false) items.push(units.tempFn(smp.temp_c || 0));
-    if (props.showGps !== false) items.push(`GPS ${gpsBars}`);
-    if (props.showScene !== false && telemetry.top_scene) items.push(telemetry.top_scene);
+    const segments = [];
+    if (props.showModel !== false) segments.push({ type: "text", text: telemetry.camera_model || "GOPRO" });
+    if (props.showIso !== false) segments.push({ type: "text", text: `ISO ${smp.iso || "--"}` });
+    if (props.showShutter !== false) segments.push({ type: "text", text: shutterStr });
+    if (props.showTemp !== false) segments.push({ type: "text", text: units.tempFn(smp.temp_c || 0) });
+    if (props.showGps !== false) {
+      const bars = smp.fix < 2 ? 1 : smp.fix >= 3 && smp.dop <= 3.5 ? 4 : smp.fix >= 3 && smp.dop <= 6.0 ? 3 : 2;
+      const barCol = bars >= 4 ? "#00e676" : bars === 3 ? "#ffb300" : "#ff3b5c";
+      segments.push({ type: "gps", text: "GPS", bars, barCol });
+    }
+    if (props.showScene !== false && telemetry.top_scene) segments.push({ type: "text", text: telemetry.top_scene });
+    if (!segments.length) segments.push({ type: "text", text: "GOPRO" });
 
-    const text = items.length ? items.join("  |  ") : "GOPRO";
-    const fontSize = fitFontSize(ctx, text, w - 18, Math.min(15, h * 0.44), 7, "700", theme.fontMono);
-    drawHaloText(ctx, text, w * 0.5, h * 0.52, {
-      color: theme.text,
-      font: `700 ${fontSize}px ${theme.fontMono}`,
-      align: "center",
-      baseline: "middle",
-      halo,
+    // Compute font size to fit all items + vector signal icon cleanly
+    const plainApprox = segments.map((s) => (s.type === "gps" ? "GPS    " : s.text)).join("  ·  ");
+    const fontSize = fitFontSize(ctx, plainApprox, w - 20, Math.min(15, h * 0.44), 7, "700", theme.fontMono);
+    ctx.font = `700 ${fontSize}px ${theme.fontMono}`;
+
+    const sepW = ctx.measureText("  ·  ").width;
+    const iconW = fontSize * 1.45;
+    const iconH = fontSize * 0.88;
+    const widths = segments.map((s) =>
+      s.type === "gps" ? ctx.measureText("GPS ").width + iconW : ctx.measureText(s.text).width
+    );
+    const totalW = widths.reduce((a, b) => a + b, 0) + sepW * Math.max(0, segments.length - 1);
+    let curX = (w - totalW) * 0.5;
+    const cy = h * 0.52;
+
+    segments.forEach((seg, idx) => {
+      if (idx > 0) {
+        drawHaloText(ctx, "  ·  ", curX, cy, { color: "rgba(255,255,255,0.34)", font: `700 ${fontSize}px ${theme.fontMono}`, align: "left", baseline: "middle", halo: halo * 0.5 });
+        curX += sepW;
+      }
+      if (seg.type === "gps") {
+        const lblW = ctx.measureText("GPS ").width;
+        drawHaloText(ctx, "GPS ", curX, cy, { color: theme.text, font: `700 ${fontSize}px ${theme.fontMono}`, align: "left", baseline: "middle", halo });
+        // Crisp 4-bar rounded vector signal strength indicator
+        const bx = curX + lblW;
+        const barW = Math.max(2, iconW * 0.17);
+        const gap = Math.max(1.2, iconW * 0.09);
+        const botY = cy + iconH * 0.44;
+        for (let b = 0; b < 4; b++) {
+          const bh = iconH * (0.28 + b * 0.24);
+          const x0 = bx + b * (barW + gap);
+          const y0 = botY - bh;
+          ctx.beginPath();
+          ctx.roundRect(x0, y0, barW, bh, barW * 0.45);
+          ctx.fillStyle = b < seg.bars ? seg.barCol : "rgba(255,255,255,0.20)";
+          ctx.fill();
+        }
+        curX += lblW + iconW;
+      } else {
+        drawHaloText(ctx, seg.text, curX, cy, { color: theme.text, font: `700 ${fontSize}px ${theme.fontMono}`, align: "left", baseline: "middle", halo });
+        curX += widths[idx];
+      }
     });
+    ctx.restore();
+  },
+
+  // 21. Experimental Ski Piste Sign (OSM Downhill Pistes + Viterbi HMM Anti-Flicker)
+  ski_piste(ctx, w, h, rc) {
+    const { t, telemetry, theme, props, halo, snowBoost, lang, pistesLoading } = rc;
+    drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
+    ctx.save();
+    clipInsidePlate(ctx, w, h, theme);
+
+    const pad = Math.max(8, Math.min(16, w * 0.045));
+    const manual = (props.manualName || "").trim();
+    const matched = samplePisteAt(telemetry.pisteTimeline, t);
+
+    let title, diffKey, refNum, subText;
+    if (manual) {
+      title = manual.toUpperCase();
+      diffKey = props.manualDifficulty || "intermediate";
+      refNum = null;
+      subText = (PISTE_DIFFICULTY[diffKey]?.[lang === "en" ? "label_en" : "label_ca"]) || "PISTA";
+    } else if (matched) {
+      title = matched.offPiste ? (props.offPisteLabel || "FORA PISTA").toUpperCase() : matched.name.toUpperCase();
+      diffKey = matched.difficulty || "intermediate";
+      refNum = props.showRef !== false ? matched.ref : null;
+      const dInfo = PISTE_DIFFICULTY[diffKey] || PISTE_DIFFICULTY.intermediate;
+      subText = dInfo[lang === "en" ? "label_en" : "label_ca"];
+    } else if (pistesLoading) {
+      title = lang === "en" ? "LOADING PISTES..." : "CERCANT PISTES OSM...";
+      diffKey = "easy";
+      refNum = null;
+      subText = "OPENSTREETMAP";
+    } else {
+      title = lang === "en" ? "NO PISTE DATA" : "SENSE PISTES A PROP";
+      diffKey = "off_piste";
+      refNum = null;
+      subText = "BETA · OSM";
+    }
+
+    const dInfo = PISTE_DIFFICULTY[diffKey] || PISTE_DIFFICULTY.intermediate;
+    const badgeR = Math.max(10, Math.min(h * 0.34, w * 0.14));
+    const bx = pad + badgeR + 2;
+    const by = h * 0.5;
+
+    // Authentic European Alpine Piste Sign Circle
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+    ctx.fillStyle = dInfo.color;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.5, badgeR * 0.13);
+    ctx.strokeStyle = dInfo.ring || "rgba(255,255,255,0.88)";
+    ctx.stroke();
+
+    const innerTxt = refNum || (diffKey === "expert" ? "◆◆" : diffKey === "advanced" ? "◆" : diffKey === "off_piste" ? "❄" : "●");
+    const innerF = fitFontSize(ctx, innerTxt, badgeR * 1.4, badgeR * (refNum ? 0.92 : 0.72), 7, "800", theme.fontDisplay);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `800 ${innerF}px ${theme.fontDisplay}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(innerTxt, bx, by + 0.5);
+    ctx.restore();
+
+    const textX = bx + badgeR + Math.max(8, w * 0.035);
+    const availW = Math.max(24, w - textX - pad);
+    const showDiff = props.showDifficulty !== false;
+
+    if (showDiff) {
+      const sf = fitFontSize(ctx, subText, availW, h * 0.21, 7, "700", theme.fontUi);
+      const tf = fitFontSize(ctx, title, availW, h * 0.36, 9, "800", theme.fontDisplay);
+      drawHaloText(ctx, subText, textX, h * 0.30, { color: dInfo.color === "#151922" ? theme.muted : dInfo.color, font: `800 ${sf}px ${theme.fontUi}`, baseline: "middle", halo });
+      drawHaloText(ctx, title, textX, h * 0.67, { color: theme.text, font: `800 ${tf}px ${theme.fontDisplay}`, baseline: "middle", halo });
+    } else {
+      const tf = fitFontSize(ctx, title, availW, h * 0.44, 10, "800", theme.fontDisplay);
+      drawHaloText(ctx, title, textX, h * 0.52, { color: theme.text, font: `800 ${tf}px ${theme.fontDisplay}`, baseline: "middle", halo });
+    }
     ctx.restore();
   },
 

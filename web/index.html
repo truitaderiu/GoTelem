@@ -21,7 +21,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.3</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.4</button>
         </div>
 
         <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
@@ -316,7 +316,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.3 — Horizon Lock 60 Hz Ultra-Suau (estil Quik) i Qualitat 4K 60–95 Mbps</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.4 — Widget Experimental Pista d'Esquí (OSM), Estil Global i Bitrate Calibrat</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>🎿 Nou Widget Experimental «Pista d'Esquí (Beta)»:</b> consulta les pistes reals d'OpenStreetMap (Boí Taüll, Baqueira, La Molina, Grandvalira, etc.) i utilitza un algoritme <b>Viterbi + alineació de rumb + histèresi</b> perquè mai salti de pista en creuar-ne una altra.</li>
+            <li><b>Color d'accent global i Paquets de Tipografies:</b> canvia el color d'accent i la font de tots els widgets alhora des del panell global + contrast neu baixat fins a <code>0%</code> (vidre ultranet).</li>
+            <li><b>Memòria de posició i mida de widgets:</b> si treus un widget i el tornes a posar, torna exactament on era; eliminat el banner pesat de suggeriment de plantilles; nou logo vectorial i icona de senyal GPS millorada.</li>
+            <li><b>Mida d'exportació calibrada:</b> bitrate VBR de qualitat (52–72 Mbps en 4K Ultra = fitxers ~2–2.8 GB en lloc de 6 GB, més compactes que l'original sense perdre nitidesa) amb estimació de mida en directe.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v2.3 — Horizon Lock 60 Hz Ultra-Suau (estil Quik) i Qualitat 4K 60–95 Mbps</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>Horizon Lock a 60 Hz reals (`GRAV` natiu fotograma a fotograma):</b> filtre gaussià de fase zero (0 ms retard) + spline cúbica Catmull-Rom + <code>autoZoom</code> amb envolvent estable (elimina els saltets de 10 Hz i el bombeig de zoom!).</li>
             <li><b>Qualitat 4K nítida (60–95+ Mbps reals):</b> nou mode WebCodecs <code>latencyMode: "quality"</code> + <code>quantizer</code> (QP 17 Ultra / QP 21 Alta) + GOP d'1 segon — elimina el bloqueig de bitrate a 7.5 Mbps i els blocs sobre neu.</li>

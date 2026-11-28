@@ -155,24 +155,85 @@ export function hexToRgba(hex, alpha = 0.82) {
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
 }
 
-export function buildActiveTheme(themeId, customCfg = null) {
+export const FONT_PACKS = {
+  theme: {
+    id: "theme",
+    name: "Del tema actual",
+    display: null,
+    ui: null,
+    mono: null,
+  },
+  alpine_pro: {
+    id: "alpine_pro",
+    name: "Alpine Broadcast (Barlow + Mono)",
+    display: "'Barlow Condensed', 'Segoe UI', sans-serif",
+    ui: "'Space Grotesk', 'Inter', sans-serif",
+    mono: "'JetBrains Mono', monospace",
+  },
+  modern_clean: {
+    id: "modern_clean",
+    name: "Modern Minimal (Inter)",
+    display: "'Inter', 'Segoe UI', sans-serif",
+    ui: "'Inter', 'Segoe UI', sans-serif",
+    mono: "'Inter', 'JetBrains Mono', sans-serif",
+  },
+  tactical_mono: {
+    id: "tactical_mono",
+    name: "Tàctic / Telemetria (JetBrains Mono)",
+    display: "'JetBrains Mono', monospace",
+    ui: "'JetBrains Mono', monospace",
+    mono: "'JetBrains Mono', monospace",
+  },
+  motorsport: {
+    id: "motorsport",
+    name: "Motorsport / F1 (Orbitron + Barlow)",
+    display: "'Orbitron', 'Barlow Condensed', sans-serif",
+    ui: "'Barlow Condensed', sans-serif",
+    mono: "'JetBrains Mono', monospace",
+  },
+  geometric: {
+    id: "geometric",
+    name: "Geomètric (Space Grotesk)",
+    display: "'Space Grotesk', 'Inter', sans-serif",
+    ui: "'Space Grotesk', 'Inter', sans-serif",
+    mono: "'Space Grotesk', monospace",
+  },
+};
+
+export function buildActiveTheme(themeId, customCfg = null, globalOverrides = null) {
   const base = THEMES[themeId] || THEMES["redbull-alpine"];
-  if (themeId !== "custom" || !customCfg) return base;
-  const corner = customCfg.cornerStyle || "rounded";
-  return {
-    ...base,
-    bg: hexToRgba(customCfg.bgHex || "#0c121e", 0.82),
-    bgAlt: hexToRgba(customCfg.bgHex || "#141e30", 0.65),
-    accent: customCfg.accent || "#00D2FF",
-    accent2: customCfg.accent2 || "#FF3B5C",
-    text: customCfg.text || "#FFFFFF",
-    fontDisplay: customCfg.font || "'Barlow Condensed', sans-serif",
-    fontUi: customCfg.font || "'Inter', sans-serif",
-    radius: corner === "rounded" ? 12 : corner === "chamfer" ? 2 : 0,
-    chamfer: corner === "chamfer" ? 12 : 0,
-    reticle: corner === "reticle",
-    accentBar: customCfg.accentBar || "left",
-  };
+  let active = base;
+  if (themeId === "custom" && customCfg) {
+    const corner = customCfg.cornerStyle || "rounded";
+    active = {
+      ...base,
+      bg: hexToRgba(customCfg.bgHex || "#0c121e", 0.82),
+      bgAlt: hexToRgba(customCfg.bgHex || "#141e30", 0.65),
+      accent: customCfg.accent || "#00D2FF",
+      accent2: customCfg.accent2 || "#FF3B5C",
+      text: customCfg.text || "#FFFFFF",
+      fontDisplay: customCfg.font || "'Barlow Condensed', sans-serif",
+      fontUi: customCfg.font || "'Inter', sans-serif",
+      radius: corner === "rounded" ? 12 : corner === "chamfer" ? 2 : 0,
+      chamfer: corner === "chamfer" ? 12 : 0,
+      reticle: corner === "reticle",
+      accentBar: customCfg.accentBar || "left",
+    };
+  }
+  if (globalOverrides) {
+    const out = { ...active };
+    if (globalOverrides.accentOverride) {
+      out.accent = globalOverrides.accentOverride;
+    }
+    const fp = globalOverrides.fontPack && FONT_PACKS[globalOverrides.fontPack];
+    if (fp && fp.display) {
+      out.fontDisplay = fp.display;
+      out.fontUi = fp.ui;
+      out.fontMono = fp.mono;
+    }
+    return out;
+  }
+  return active;
 }
 
 export const UNIT_SYSTEMS = {
@@ -411,16 +472,16 @@ function adjustRgbaAlpha(rgbaStr, boost) {
   const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(rgbaStr || "");
   if (!m) return rgbaStr;
   const baseA = m[4] !== undefined ? parseFloat(m[4]) : 1;
-  // boost 0..1: at 0 -> ~45% of base alpha (light glass); at 0.5 -> base alpha; at 1 -> deep 0.96 snow-contrast scrim
+  // boost 0..1: at 0 -> ultra-light 8% clear glass; at 0.5 -> theme base alpha; at 1 -> deep 0.96 snow-contrast scrim
   let a;
   if (boost <= 0.5) {
     const k = boost / 0.5;
-    a = baseA * (0.42 + 0.58 * k);
+    a = baseA * (0.08 + 0.92 * k);
   } else {
     const k = (boost - 0.5) / 0.5;
-    a = baseA + (0.95 - baseA) * k;
+    a = baseA + (0.96 - baseA) * k;
   }
-  return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${Math.max(0.18, Math.min(0.96, a)).toFixed(3)})`;
+  return `rgba(${m[1]}, ${m[2]}, ${m[3]}, ${Math.max(0.05, Math.min(0.96, a)).toFixed(3)})`;
 }
 
 export function drawWidgetPlate(ctx, w, h, theme, opts = {}, snowBoost = 0.5) {
@@ -499,16 +560,16 @@ export function drawHaloText(ctx, text, x, y, {
   ctx.font = font;
   ctx.textAlign = align;
   ctx.textBaseline = baseline;
-  if (halo > 0.08) {
-    // Crisp dark snow-contrast outline stroke so text stays razor sharp over bright snow
+  if (halo > 0.04) {
+    // Smooth dark snow-contrast outline stroke (0% = completely clean/zero halo, 100% = bold alpine halo)
     ctx.lineJoin = "round";
-    ctx.lineWidth = Math.max(1.5, halo * 4.5);
-    ctx.strokeStyle = `rgba(0, 0, 0, ${Math.min(0.92, halo * 0.9)})`;
+    ctx.lineWidth = Math.max(0.8, halo * 4.2);
+    ctx.strokeStyle = `rgba(0, 0, 0, ${Math.min(0.92, halo * 0.88)})`;
     ctx.strokeText(text, x, y);
 
-    ctx.shadowColor = `rgba(0, 0, 0, ${Math.min(0.95, halo * 0.95)})`;
-    ctx.shadowBlur = Math.max(2, halo * 10);
-    ctx.shadowOffsetY = Math.max(1, halo * 2);
+    ctx.shadowColor = `rgba(0, 0, 0, ${Math.min(0.92, halo * 0.90)})`;
+    ctx.shadowBlur = Math.max(1, halo * 9);
+    ctx.shadowOffsetY = Math.max(0.5, halo * 2);
   }
   if (glowColor && glowBlur > 0) {
     ctx.shadowColor = glowColor;

@@ -1,12 +1,13 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
 import { t } from "./i18n.js";
-import { THEMES, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js";
 import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js";
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
 import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport } from "./web-exporter.js";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps } from "./web-exporter.js";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -23,6 +24,8 @@ const DEFAULT_GLOBAL = {
   timeSyncMs: 0,
   snowBoost: 0.55,
   opacity: 1.0,
+  accentOverride: "",
+  fontPack: "theme",
 };
 
 const DEFAULT_FILTERS = {
@@ -62,7 +65,10 @@ const state = {
   leftTab: "widgets",
   selectedWidgetId: null,
   widgets: [],
+  rememberedWidgets: {},
   customPatterns: [],
+  pistesRaw: null,
+  pistesLoading: false,
 
   global: { ...DEFAULT_GLOBAL },
   filters: { ...DEFAULT_FILTERS },
@@ -153,6 +159,54 @@ function findFreeSlot(w, h) {
     }
   }
   return { x: Math.max(0.02, Math.min(0.96 - w, 0.35)), y: Math.max(0.04, Math.min(0.95 - h, 0.35)) };
+}
+
+function rememberWidgetLayout(w) {
+  if (!w || !w.type) return;
+  state.rememberedWidgets[w.type] = {
+    x: w.x,
+    y: w.y,
+    w: w.w,
+    h: w.h,
+    opacity: w.opacity ?? 1.0,
+    props: JSON.parse(JSON.stringify(w.props || {})),
+  };
+  try { localStorage.setItem("gotelem_remembered_widgets", JSON.stringify(state.rememberedWidgets)); } catch {}
+}
+
+async function ensureSkiPistesLoaded(forceRecompute = false) {
+  if (!state.telemetry) return;
+  const pisteW = state.widgets.find((w) => w.type === "ski_piste");
+  const minHoldSec = Number(pisteW?.props?.minHoldSec ?? 4.0);
+
+  if (state.webMode && !state.browserVideoUrl) {
+    state.telemetry.pisteTimeline = getDemoPisteTimeline(state.telemetry.duration_s || 60);
+    drawCurrentHud();
+    return;
+  }
+  if (!state.telemetry.bounds) return;
+
+  if (state.pistesRaw && !forceRecompute && state.telemetry.pisteTimeline) return;
+  if (state.pistesRaw && forceRecompute) {
+    state.telemetry.pisteTimeline = matchTrackToPistes(state.telemetry, state.pistesRaw, { minHoldSec });
+    drawCurrentHud();
+    return;
+  }
+
+  state.pistesLoading = true;
+  drawCurrentHud();
+  try {
+    const pistes = await fetchSkiPistesForBounds(state.telemetry.bounds, state.webMode);
+    state.pistesRaw = pistes;
+    state.telemetry.pisteTimeline = matchTrackToPistes(state.telemetry, pistes, { minHoldSec });
+    const count = new Set(state.telemetry.pisteTimeline.filter((r) => !r.offPiste).map((r) => r.name)).size;
+    if (count > 0) showToast(`🎿 ${count} pistes detectades (OSM)`);
+  } catch (err) {
+    console.warn("Ski pistes fetch error:", err);
+  } finally {
+    state.pistesLoading = false;
+    drawCurrentHud();
+  }
 }
 
 function createWidget(type, overrides = {}) {
@@ -567,7 +621,8 @@ function renderLeftDock() {
         `;
         btn.onclick = () => {
           if (isActive) {
-            // Toggle OFF: remove widgets of this type cleanly
+            // Toggle OFF: remember exact position, size & settings before removing!
+            rememberWidgetLayout(existing[existing.length - 1]);
             const removedIds = new Set(existing.map((w) => w.id));
             state.widgets = state.widgets.filter((w) => w.type !== item.type);
             if (removedIds.has(state.selectedWidgetId)) state.selectedWidgetId = null;
@@ -578,13 +633,15 @@ function renderLeftDock() {
             drawCurrentHud();
             showToast(`− ${name}`);
           } else {
-            const nw = createWidget(item.type);
+            const saved = state.rememberedWidgets[item.type];
+            const nw = createWidget(item.type, saved ? { ...saved, props: { ...(saved.props || {}) } } : {});
             state.widgets.push(nw);
             pushHistory();
             renderWidgetHandles();
             selectWidget(nw.id);
             renderLeftDock();
             drawCurrentHud();
+            if (item.type === "ski_piste") ensureSkiPistesLoaded();
             showToast(`+ ${name}`);
           }
         };
@@ -912,8 +969,31 @@ function renderInspector() {
           </select>
         </div>
         ${renderRangeRow("inpTimeSync", t(state.lang, "timeSync"), state.global.timeSyncMs, -3000, 3000, 50, `${state.global.timeSyncMs} ms`, "g:timeSyncMs", "Desplaça la telemetria endavant o enrere si notes un petit retard respecte la imatge.")}
-        ${renderRangeRow("inpSnowBoost", t(state.lang, "snowBoost"), state.global.snowBoost, 0, 1, 0.05, `${Math.round(state.global.snowBoost * 100)}%`, "g:snowBoost", "Augmenta la foscor de les targetes i afegeix un contorn fosc al text perquè es llegeixi perfecte sobre neu brillant.")}
+        ${renderRangeRow("inpSnowBoost", t(state.lang, "snowBoost"), state.global.snowBoost, 0, 1, 0.05, `${Math.round(state.global.snowBoost * 100)}%`, "g:snowBoost", "0% = vidre ultranet sense contorn; 100% = fons fosc i contorn gruixut per neu molt brillant.")}
         ${renderRangeRow("inpGlobalOp", t(state.lang, "globalOpacity"), state.global.opacity, 0.2, 1, 0.05, `${Math.round(state.global.opacity * 100)}%`, "g:opacity", "Transparència general de tots els widgets.")}
+
+        <div class="prop-row" style="margin-top:8px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.08);">
+          <div class="prop-label">
+            <span>Color d'accent global</span>
+            <span class="val">${state.global.accentOverride || "Tema"} <button class="btn-reset-mini" data-reset="g:accentOverride" title="Usar color del tema">↺</button></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px;">
+            <input type="color" id="inpGlobalAccent" value="${state.global.accentOverride || (THEMES[state.themeId]?.accent || "#00d2ff")}" title="Canvia el color d'accent de tots els widgets alhora" />
+            ${["#00D2FF", "#FFCC00", "#FF2A54", "#00E676", "#FF6D00", "#FFFFFF"].map((hex) => `
+              <button type="button" class="swatch-btn" data-global-swatch="${hex}" title="${hex}" style="width:20px;height:20px;border-radius:50%;border:2px solid ${state.global.accentOverride === hex ? "#fff" : "rgba(255,255,255,0.22)"};background:${hex};cursor:pointer;padding:0;"></button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div class="prop-row" style="margin-top:8px;">
+          <div class="prop-label">
+            <span>Paquet de tipografies</span>
+            <span class="val"><button class="btn-reset-mini" data-reset="g:fontPack" title="Usar font del tema">↺</button></span>
+          </div>
+          <select id="inpFontPack">
+            ${Object.values(FONT_PACKS).map((fp) => `<option value="${fp.id}" ${(state.global.fontPack || "theme") === fp.id ? "selected" : ""}>${fp.name}</option>`).join("")}
+          </select>
+        </div>
       </div>
 
       ${state.themeId === "custom" ? `
@@ -988,6 +1068,12 @@ function renderInspector() {
     $("inpTimeSync").oninput = (e) => { state.global.timeSyncMs = Number(e.target.value); $("inpTimeSync_val").textContent = `${state.global.timeSyncMs} ms`; drawCurrentHud(); };
     $("inpSnowBoost").oninput = (e) => { state.global.snowBoost = Number(e.target.value); $("inpSnowBoost_val").textContent = `${Math.round(state.global.snowBoost * 100)}%`; drawCurrentHud(); };
     $("inpGlobalOp").oninput = (e) => { state.global.opacity = Number(e.target.value); $("inpGlobalOp_val").textContent = `${Math.round(state.global.opacity * 100)}%`; drawCurrentHud(); };
+    $("inpGlobalAccent").oninput = (e) => { state.global.accentOverride = e.target.value; drawCurrentHud(); };
+    $("inpGlobalAccent").onchange = () => { pushHistory(); renderInspector(); };
+    el.querySelectorAll("[data-global-swatch]").forEach((btn) => {
+      btn.onclick = () => { state.global.accentOverride = btn.dataset.globalSwatch; pushHistory(); renderInspector(); drawCurrentHud(); };
+    });
+    $("inpFontPack").onchange = (e) => { state.global.fontPack = e.target.value; pushHistory(); drawCurrentHud(); };
 
     const saveCt = () => {
       try { localStorage.setItem("gotelem_custom_theme", JSON.stringify(state.customTheme)); } catch {}
@@ -1282,6 +1368,17 @@ function renderInspector() {
         </div>`;
       break;
 
+    case "ski_piste":
+      basicHtml = `
+        ${renderRangeRow("wpPisteHold", "Temps mínim en pista (anti-salts)", p.minHoldSec ?? 4.0, 1, 10, 0.5, `${Number(p.minHoldSec ?? 4).toFixed(1)} s`, null, "Histèresi Viterbi: evita que canviï de pista en creuar-ne una altra momentàniament.")}
+        ${renderBoolRow("wpPisteDiff", "Mostrar etiqueta de dificultat", p.showDifficulty !== false)}
+        ${renderBoolRow("wpPisteRef", "Mostrar número de pista (si existeix)", p.showRef !== false)}
+        <button id="btnRefreshPistes" class="btn btn-sm" style="width:100%;margin-top:6px;">🔄 Actualitzar pistes OpenStreetMap</button>`;
+      advHtml = `
+        <div class="prop-row"><label class="prop-label">Etiqueta Fora Pista</label><input type="text" id="wpOffPisteLbl" value="${esc(p.offPisteLabel || "FORA PISTA")}" /></div>
+        <div class="prop-row"><label class="prop-label">Nom manual (opcional, fixa la pista)</label><input type="text" id="wpPisteManual" placeholder="Deixa buit per detecció automàtica" value="${esc(p.manualName || "")}" /></div>`;
+      break;
+
     case "title_badge":
       basicHtml = `
         <div class="prop-row"><label class="prop-label">Títol</label><input type="text" id="wpTitle" value="${esc(p.title || "BOÍ TAÜLL")}" /></div>
@@ -1508,6 +1605,20 @@ function renderInspector() {
   if ($("btnResetLean")) $("btnResetLean").onclick = () => {
     p.zeroOffsetDeg = 0; pushHistory(); renderInspector(); drawCurrentHud(); showToast("Calibratge restablert a 0°");
   };
+  if ($("wpPisteHold")) $("wpPisteHold").oninput = (e) => {
+    p.minHoldSec = Number(e.target.value);
+    if ($("wpPisteHold_val")) $("wpPisteHold_val").textContent = `${p.minHoldSec.toFixed(1)} s`;
+    ensureSkiPistesLoaded(true);
+  };
+  bindProp("wpPisteDiff", "showDifficulty");
+  bindProp("wpPisteRef", "showRef");
+  bindProp("wpOffPisteLbl", "offPisteLabel");
+  bindProp("wpPisteManual", "manualName");
+  if ($("btnRefreshPistes")) $("btnRefreshPistes").onclick = () => {
+    state.pistesRaw = null;
+    if (state.telemetry) state.telemetry.pisteTimeline = null;
+    ensureSkiPistesLoaded(false);
+  };
 
   $("btnWFront").onclick = () => { const i = state.widgets.indexOf(w); if (i >= 0) { state.widgets.push(state.widgets.splice(i, 1)[0]); pushHistory(); syncBox(); } };
   $("btnWBack").onclick = () => { const i = state.widgets.indexOf(w); if (i >= 0) { state.widgets.unshift(state.widgets.splice(i, 1)[0]); pushHistory(); syncBox(); } };
@@ -1533,6 +1644,8 @@ function esc(s) { return String(s || "").replace(/"/g, "&quot;"); }
 
 function deleteSelectedWidget() {
   if (!state.selectedWidgetId) return;
+  const target = state.widgets.find((w) => w.id === state.selectedWidgetId);
+  if (target) rememberWidgetLayout(target);
   state.widgets = state.widgets.filter((w) => w.id !== state.selectedWidgetId);
   state.selectedWidgetId = null;
   pushHistory(); renderWidgetHandles(); selectWidget(null); renderLeftDock(); drawCurrentHud();
@@ -1744,15 +1857,15 @@ function loadDemoSession() {
 function finishVideoSetup(telem) {
   updateProxyButton();
   updateGpsHealthBadge();
+  state.pistesRaw = null;
+  $("smartBanner")?.classList.add("hidden");
   const sug = telem?.suggested_preset;
   state.suggestedPresetId = sug || null;
   if (!state.widgets.length && sug && BUILTIN_PRESETS[sug]) {
     applyPreset(BUILTIN_PRESETS[sug], true);
-  } else if (sug && BUILTIN_PRESETS[sug]) {
-    const p = BUILTIN_PRESETS[sug];
-    const st = telem.stats || {};
-    $("smartBannerText").innerHTML = `✨ <b>${telem.top_scene || "ACTION"}</b> (${st.max_speed_kmh} km/h · -${Math.round(st.alt_drop_m)}m · ${st.jump_count || 0} salts) → <b>${p.name_ca}</b>`;
-    $("smartBanner").classList.remove("hidden");
+  }
+  if (state.widgets.some((w) => w.type === "ski_piste")) {
+    ensureSkiPistesLoaded();
   }
   layoutStage();
   renderLeftDock();
@@ -1886,23 +1999,29 @@ function updateExportSummary() {
   const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
   const res = $("expRes").value;
   const aspect = $("expAspect").value;
-  const fps = Number($("expFps").value) || 30;
+  const reqFps = Number($("expFps").value) || 30;
+  const quality = $("expQuality").value;
   const dims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, res, aspect);
   const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
+  const outFps = state.webMode ? Math.max(30, reqFps) : Math.round(state.videoMeta.fps || 60);
+  const estBps = computeTargetBitrateBps(dims.width, dims.height, outFps, quality);
+  const estMb = (estBps * dur) / 8 / 1048576;
+  const estSizeStr = estMb >= 1024 ? `~${(estMb / 1024).toFixed(2)} GB` : `~${Math.round(estMb)} MB`;
+
   if (!state.webMode) {
-    const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} · ${lensTag}`;
+    const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} @ ${outFps}fps · ${lensTag}`;
     $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
     return;
   }
-  const baseTxt = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · WebCodecs MP4 · ${dims.width}×${dims.height} · ${lensTag}`;
+  const baseTxt = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · MP4 ${dims.width}×${dims.height} @ ${outFps}fps (${Math.round(estBps / 1e6)} Mbps · ${estSizeStr}) · ${lensTag}`;
   $("expSummaryInfo").textContent = baseTxt;
   const seq = ++_summaryProbeSeq;
-  probeWebEncoderSupport(dims.width, dims.height, fps, $("expQuality").value, $("expCodec").value).then((info) => {
+  probeWebEncoderSupport(dims.width, dims.height, outFps, quality, $("expCodec").value).then((info) => {
     if (seq !== _summaryProbeSeq || !info) return;
     if (info.hwMode === "prefer-hardware") {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU Hardware`;
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU`;
     } else {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ Chrome CPU (per NVENC 3× ràpid a 4K60, usa start_gotelem.bat)`;
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ CPU (per NVENC 3× ràpid usa start_gotelem.bat)`;
     }
   }).catch(() => {});
 }
@@ -2297,7 +2416,7 @@ function bindEvents() {
   $("btnLabReset").onclick = () => { state.filters = { ...DEFAULT_FILTERS }; reloadTelemetryWithFilters(); showToast("Filtres GPS restablerts"); };
 
   $("btnOpenExport").onclick = openExportModal;
-  ["expRes", "expAspect", "expMode", "expFps", "expCodec"].forEach((id) => {
+  ["expRes", "expAspect", "expMode", "expFps", "expCodec", "expQuality"].forEach((id) => {
     $(id).onchange = updateExportSummary;
   });
   $("btnStartExport").onclick = runVideoExport;
@@ -2350,6 +2469,8 @@ async function init() {
   try {
     const savedCt = JSON.parse(localStorage.getItem("gotelem_custom_theme") || "null");
     if (savedCt) state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...savedCt };
+    const savedRem = JSON.parse(localStorage.getItem("gotelem_remembered_widgets") || "null");
+    if (savedRem && typeof savedRem === "object") state.rememberedWidgets = savedRem;
   } catch {}
   bindEvents();
   setupVideoSyncLoop();
