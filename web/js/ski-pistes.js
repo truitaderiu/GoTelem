@@ -67,7 +67,8 @@ function groupOsmWaysToPistes(elements) {
 
 async function loadPyreneesOfflineDb() {
   if (!_pyreneesDbPromise) {
-    _pyreneesDbPromise = fetch("./data/pyrenees_pistes.json")
+    const url = new URL("../data/pyrenees_pistes.json?v=252", import.meta.url).href;
+    _pyreneesDbPromise = fetch(url)
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null);
   }

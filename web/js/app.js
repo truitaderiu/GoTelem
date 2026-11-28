@@ -1,13 +1,13 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
-import { t } from "./i18n.js";
-import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js";
-import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js";
-import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
-import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
-import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js";
-import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js";
+import { t } from "./i18n.js?v=252";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=252";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=252";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js?v=252";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=252";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=252";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=252";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=252";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -135,6 +135,7 @@ function applySnapshot(snapStr) {
   renderLeftDock();
   renderInspector();
   updateUndoButtons();
+  if (state.widgets.some((w) => w.type === "ski_piste")) ensureSkiPistesLoaded();
 }
 
 function undo() { if (state.historyIdx > 0) { state.historyIdx--; applySnapshot(state.history[state.historyIdx]); showToast("Desfet"); } }
@@ -187,26 +188,31 @@ async function ensureSkiPistesLoaded(forceRecompute = false) {
   }
   if (!state.telemetry.bounds) return;
 
-  if (state.pistesRaw && !forceRecompute && state.telemetry.pisteTimeline) return;
-  if (state.pistesRaw && forceRecompute) {
+  if (state.pistesRaw?.length && !forceRecompute && state.telemetry.pisteTimeline?.length) return;
+  if (state.pistesRaw?.length && forceRecompute) {
     state.telemetry.pisteTimeline = matchTrackToPistes(state.telemetry, state.pistesRaw, { minHoldSec });
     drawCurrentHud();
     return;
   }
 
   state.pistesLoading = true;
+  state.pistesError = null;
   drawCurrentHud();
   try {
     const pistes = await fetchSkiPistesForBounds(state.telemetry.bounds, state.webMode);
     state.pistesRaw = pistes;
     state.telemetry.pisteTimeline = matchTrackToPistes(state.telemetry, pistes, { minHoldSec });
     const count = new Set(state.telemetry.pisteTimeline.filter((r) => !r.offPiste).map((r) => r.name)).size;
-    if (count > 0) showToast(`🎿 ${count} pistes detectades (OSM)`);
+    if (count > 0) showToast(`🎿 ${count} pistes detectades`);
   } catch (err) {
+    state.pistesError = String(err?.message || err);
     console.warn("Ski pistes fetch error:", err);
   } finally {
     state.pistesLoading = false;
     drawCurrentHud();
+    if (state.widgets.find((w) => w.id === state.selectedWidgetId)?.type === "ski_piste") {
+      renderInspector();
+    }
   }
 }
 
@@ -245,6 +251,7 @@ function applyPreset(presetObj, silent = false) {
   renderLeftDock();
   renderInspector();
   drawCurrentHud();
+  if (state.widgets.some((w) => w.type === "ski_piste")) ensureSkiPistesLoaded();
   if (!silent) showToast(`Plantilla aplicada: ${presetObj.name_ca || presetObj.name}`);
 }
 
@@ -1385,16 +1392,29 @@ function renderInspector() {
         </div>`;
       break;
 
-    case "ski_piste":
+    case "ski_piste": {
+      const tl = state.telemetry?.pisteTimeline || [];
+      const b = state.telemetry?.bounds;
+      const pStatus = state.pistesLoading
+        ? "⏳ Cercant pistes a la base del Pirineu / OSM..."
+        : state.pistesError
+          ? `⚠️ Error: ${esc(state.pistesError)}`
+          : !b
+            ? "⚠️ Aquest vídeo no té coordenades GPS vàlides (comprova Fix/DOP al panell global)."
+            : tl.length
+              ? `✅ ${state.pistesRaw?.length || tl.length} pistes a la zona · ${tl.map((r) => r.name).join(" → ")}`
+              : `ℹ️ Sense pistes a prop de (${b.min_lat.toFixed(3)}, ${b.min_lon.toFixed(3)})`;
       basicHtml = `
+        <div style="font-size:11px;color:var(--text-muted);background:rgba(255,255,255,0.04);padding:6px 8px;border-radius:6px;margin-bottom:8px;line-height:1.4;">${pStatus}</div>
         ${renderRangeRow("wpPisteHold", "Temps mínim en pista (anti-salts)", p.minHoldSec ?? 4.0, 1, 10, 0.5, `${Number(p.minHoldSec ?? 4).toFixed(1)} s`, null, "Histèresi Viterbi: evita que canviï de pista en creuar-ne una altra momentàniament.")}
         ${renderBoolRow("wpPisteDiff", "Mostrar etiqueta de dificultat", p.showDifficulty !== false)}
         ${renderBoolRow("wpPisteRef", "Mostrar número de pista (si existeix)", p.showRef !== false)}
-        <button id="btnRefreshPistes" class="btn btn-sm" style="width:100%;margin-top:6px;">🔄 Actualitzar pistes OpenStreetMap</button>`;
+        <button id="btnRefreshPistes" class="btn btn-sm" style="width:100%;margin-top:6px;">🔄 Actualitzar pistes</button>`;
       advHtml = `
         <div class="prop-row"><label class="prop-label">Etiqueta Fora Pista</label><input type="text" id="wpOffPisteLbl" value="${esc(p.offPisteLabel || "FORA PISTA")}" /></div>
         <div class="prop-row"><label class="prop-label">Nom manual (opcional, fixa la pista)</label><input type="text" id="wpPisteManual" placeholder="Deixa buit per detecció automàtica" value="${esc(p.manualName || "")}" /></div>`;
       break;
+    }
 
     case "title_badge":
       basicHtml = `
@@ -1699,6 +1719,7 @@ async function reloadTelemetryWithFilters() {
     state.telemetry = data;
   }
   updateGpsHealthBadge();
+  if (state.widgets.some((w) => w.type === "ski_piste")) ensureSkiPistesLoaded(true);
   renderInspector();
   renderLeftDock();
   drawCurrentHud();
