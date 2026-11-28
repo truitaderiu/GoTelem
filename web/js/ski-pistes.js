@@ -32,6 +32,39 @@ const DIFF_CODE_MAP = {
 const _pisteBboxCache = new Map();
 let _pyreneesDbPromise = null;
 
+function normalizePisteKey(name) {
+  return String(name || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function groupOsmWaysToPistes(elements) {
+  const groups = new Map();
+  for (const el of elements || []) {
+    if (el.type !== "way" || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+    const tags = el.tags || {};
+    const rawName = tags.name || tags["piste:name"] || (tags.ref ? `Pista ${tags.ref}` : "");
+    if (!rawName) continue;
+    const diff = (tags["piste:difficulty"] || "intermediate").toLowerCase();
+    const key = normalizePisteKey(rawName);
+    if (!key) continue;
+
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, name: rawName, difficulty: diff, ref: tags.ref || null, polylines: [] };
+      groups.set(key, g);
+    } else {
+      if (rawName.length >= g.name.length && /[^\x00-\x7f]/.test(rawName)) g.name = rawName;
+      if (!g.ref && tags.ref) g.ref = tags.ref;
+    }
+    g.polylines.push(el.geometry.map((pt) => [pt.lat, pt.lon]));
+  }
+  return [...groups.values()];
+}
+
 async function loadPyreneesOfflineDb() {
   if (!_pyreneesDbPromise) {
     _pyreneesDbPromise = fetch("./data/pyrenees_pistes.json")
