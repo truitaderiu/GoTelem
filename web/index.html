@@ -21,7 +21,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.4</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.5</button>
         </div>
 
         <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
@@ -247,11 +247,20 @@
               </select>
             </div>
             <div class="prop-row">
-              <label class="prop-label" data-i18n="exportFps">FPS de l'Overlay</label>
-              <select id="expFps">
-                <option value="15" selected>15 fps (Recomanat · vídeo 60fps nadiu, ultra ràpid)</option>
-                <option value="30">30 fps (Fluït · sobre vídeo 60fps)</option>
+              <label class="prop-label">FPS del Vídeo</label>
+              <select id="expVideoFps">
+                <option value="original" selected>Original del vídeo</option>
                 <option value="60">60 fps (Màxima fluïdesa)</option>
+                <option value="30">30 fps (Equilibrat i ràpid)</option>
+                <option value="24">24 fps (Cinemàtic)</option>
+              </select>
+            </div>
+            <div class="prop-row">
+              <label class="prop-label" data-i18n="exportFps">FPS de l'Overlay (HUD)</label>
+              <select id="expFps">
+                <option value="15" selected>15 fps (Recomanat · ultra ràpid)</option>
+                <option value="30">30 fps (Fluït)</option>
+                <option value="60">60 fps (Màxim)</option>
               </select>
             </div>
             <div class="prop-row">
@@ -316,7 +325,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.4 — Widget Experimental Pista d'Esquí (OSM), Estil Global i Bitrate Calibrat</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.5 — Pistes del Pirineu Offline (2.137 pistes), Horizon Lock 360° estil Quik i Selector FPS</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>🎿 Base de dades integrada de 2.137 pistes del Pirineu:</b> Baqueira Beret, Boí Taüll, La Molina, Masella, Grandvalira, Ordino, Pal Arinsal, Espot, Port Ainé, Port del Comte, Vallter, Cerler i Formigal funcionen a l'instant (&lt;40 ms) i 100% sense CORS ni timeouts (amb Overpass com a fallback mundial).</li>
+            <li><b>Horizon Lock precisió Quik (`atan2(gx, gy)` 360°):</b> correcció exacta independent del pitch (arregla els errors mirant cap avall), filtre de resposta ràpida (<code>sigma=0.65</code>) que clava els sots al fotograma exacte i envolvent de zoom ultra-estable (±2.2s).</li>
+            <li><b>Selector independent de FPS del Vídeo:</b> escull <code>Original</code> (detecta 59.94 fps reals al navegador!), <code>60 fps</code>, <code>30 fps</code> o <code>24 fps</code>.</li>
+            <li><b>Color d'accent global vs individual sense conflictes:</b> toggle net de «Color propi» per widget + opció «Prioritzar sobre colors individuals» i botó «Unificar tots».</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v2.4 — Widget Experimental Pista d'Esquí (OSM), Estil Global i Bitrate Calibrat</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>🎿 Nou Widget Experimental «Pista d'Esquí (Beta)»:</b> consulta les pistes reals d'OpenStreetMap (Boí Taüll, Baqueira, La Molina, Grandvalira, etc.) i utilitza un algoritme <b>Viterbi + alineació de rumb + histèresi</b> perquè mai salti de pista en creuar-ne una altra.</li>
             <li><b>Color d'accent global i Paquets de Tipografies:</b> canvia el color d'accent i la font de tots els widgets alhora des del panell global + contrast neu baixat fins a <code>0%</code> (vidre ultranet).</li>

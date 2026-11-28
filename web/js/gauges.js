@@ -236,7 +236,8 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
     const w = Math.max(36, widget.w * canvasW);
     const h = Math.max(22, widget.h * canvasH);
     const props = widget.props || {};
-    const accent = props.accentColor || baseTheme.accent;
+    const useGlobal = Boolean(state.global.forceGlobalAccent && state.global.accentOverride);
+    const accent = useGlobal ? baseTheme.accent : (props.accentColor || baseTheme.accent);
     const textCol = props.textColor || baseTheme.text;
     const theme = { ...baseTheme, accent, text: textCol };
     const rotRad = ((Number(props.rotationDeg) || 0) * Math.PI) / 180;

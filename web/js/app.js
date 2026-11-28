@@ -6,7 +6,7 @@ import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, 
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
 import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps } from "./web-exporter.js";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js";
 import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js";
 
 const DEFAULT_CUSTOM_THEME = {
@@ -25,6 +25,7 @@ const DEFAULT_GLOBAL = {
   snowBoost: 0.55,
   opacity: 1.0,
   accentOverride: "",
+  forceGlobalAccent: false,
   fontPack: "theme",
 };
 
@@ -983,6 +984,16 @@ function renderInspector() {
               <button type="button" class="swatch-btn" data-global-swatch="${hex}" title="${hex}" style="width:20px;height:20px;border-radius:50%;border:2px solid ${state.global.accentOverride === hex ? "#fff" : "rgba(255,255,255,0.22)"};background:${hex};cursor:pointer;padding:0;"></button>
             `).join("")}
           </div>
+          ${renderBoolRow("inpForceGlobalAccent", "Prioritzar sobre colors individuals", Boolean(state.global.forceGlobalAccent), "Si està actiu, el color global mana sobre tots els widgets sense esborrar el seu color individual.")}
+          ${(() => {
+            const customCnt = state.widgets.filter((x) => Boolean(x.props?.accentColor)).length;
+            return customCnt > 0
+              ? `<div style="display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:var(--text-muted);margin-top:4px;">
+                   <span>${customCnt} widget${customCnt > 1 ? "s" : ""} amb color propi</span>
+                   <button type="button" id="btnUnifyAccents" class="btn-reset-mini" title="Esborra els colors individuals perquè tots segueixin el color global">Unificar tots</button>
+                 </div>`
+              : "";
+          })()}
         </div>
 
         <div class="prop-row" style="margin-top:8px;">
@@ -1070,6 +1081,12 @@ function renderInspector() {
     $("inpGlobalOp").oninput = (e) => { state.global.opacity = Number(e.target.value); $("inpGlobalOp_val").textContent = `${Math.round(state.global.opacity * 100)}%`; drawCurrentHud(); };
     $("inpGlobalAccent").oninput = (e) => { state.global.accentOverride = e.target.value; drawCurrentHud(); };
     $("inpGlobalAccent").onchange = () => { pushHistory(); renderInspector(); };
+    $("inpForceGlobalAccent").onchange = (e) => { state.global.forceGlobalAccent = e.target.checked; pushHistory(); renderInspector(); drawCurrentHud(); };
+    if ($("btnUnifyAccents")) $("btnUnifyAccents").onclick = () => {
+      state.widgets.forEach((item) => { if (item.props) delete item.props.accentColor; });
+      pushHistory(); renderInspector(); drawCurrentHud();
+      showToast("Tots els widgets ara segueixen el color global!");
+    };
     el.querySelectorAll("[data-global-swatch]").forEach((btn) => {
       btn.onclick = () => { state.global.accentOverride = btn.dataset.globalSwatch; pushHistory(); renderInspector(); drawCurrentHud(); };
     });
@@ -1432,12 +1449,15 @@ function renderInspector() {
           ${renderRangeRow("wpBorderW", "Vora", p.borderWidth ?? 1.5, 0, 4, 0.5, `${p.borderWidth ?? 1.5}px`)}
         </div>
         <div class="prop-row-inline">
-          <span class="prop-label">Accent</span>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11.5px;">
+            <input type="checkbox" id="wpUseCustomAccent" ${p.accentColor ? "checked" : ""} />
+            <span>Color d'accent propi</span>
+          </label>
           <div style="display:flex;gap:5px;align-items:center;">
-            <input type="color" id="wpAccent" value="${p.accentColor || theme.accent}" />
-            <button id="btnResetAccent" class="btn-reset-mini">↺</button>
+            <input type="color" id="wpAccent" value="${p.accentColor || state.global.accentOverride || theme.accent}" ${p.accentColor ? "" : "disabled"} />
           </div>
         </div>
+        ${p.accentColor && state.global.forceGlobalAccent && state.global.accentOverride ? `<div style="font-size:10px;color:var(--warn);margin:-2px 0 6px;">⚠️ El color global té prioritat (desactiva «Prioritzar sobre colors individuals» al panell global).</div>` : ""}
         <div class="prop-row-inline">
           <span class="prop-label">Text / Fons</span>
           <div style="display:flex;gap:5px;align-items:center;">
@@ -1484,10 +1504,14 @@ function renderInspector() {
   $("wpRot").oninput = (e) => { p.rotationDeg = Number(e.target.value); $("wpRot_val").textContent = `${p.rotationDeg}°`; drawCurrentHud(); };
   $("wpRadius").oninput = (e) => { p.borderRadius = Number(e.target.value); $("wpRadius_val").textContent = `${p.borderRadius}px`; drawCurrentHud(); };
   $("wpBorderW").oninput = (e) => { p.borderWidth = Number(e.target.value); $("wpBorderW_val").textContent = `${p.borderWidth}px`; drawCurrentHud(); };
+  $("wpUseCustomAccent").onchange = (e) => {
+    if (e.target.checked) p.accentColor = $("wpAccent").value || state.global.accentOverride || theme.accent;
+    else delete p.accentColor;
+    pushHistory(); renderInspector(); drawCurrentHud();
+  };
   $("wpAccent").oninput = (e) => { p.accentColor = e.target.value; drawCurrentHud(); };
   $("wpTextCol").oninput = (e) => { p.textColor = e.target.value; drawCurrentHud(); };
   $("wpBgCol").oninput = (e) => { p.bgColor = e.target.value; drawCurrentHud(); };
-  $("btnResetAccent").onclick = () => { delete p.accentColor; pushHistory(); renderInspector(); drawCurrentHud(); };
   $("btnResetColors").onclick = () => { delete p.textColor; delete p.bgColor; pushHistory(); renderInspector(); drawCurrentHud(); };
   $("wpLocked").onchange = (e) => { p.locked = e.target.checked; pushHistory(); renderWidgetHandles(); };
   if ($("btnUploadLogo")) $("btnUploadLogo").onclick = () => {
@@ -1806,7 +1830,10 @@ async function loadBrowserMp4File(file) {
   stopDemoPlayback();
   showToast(`Analitzant ${file.name} directament al navegador...`);
   try {
-    const raw = await extractGpmfFromBrowserFile(file);
+    const [raw, detectedFps] = await Promise.all([
+      extractGpmfFromBrowserFile(file),
+      detectMp4VideoFps(file),
+    ]);
     state.browserRawGpmf = raw;
     state.browserVideoFile = file;
     state.browserVideoName = file.name;
@@ -1824,7 +1851,7 @@ async function loadBrowserMp4File(file) {
       width: videoEl.videoWidth || 1920,
       height: videoEl.videoHeight || 1080,
       duration_s: videoEl.duration || raw.duration_s || 60,
-      fps: 30,
+      fps: detectedFps || 30,
       video_codec: "LOCAL MP4",
       size_bytes: file.size,
     };
@@ -1999,17 +2026,19 @@ function updateExportSummary() {
   const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
   const res = $("expRes").value;
   const aspect = $("expAspect").value;
-  const reqFps = Number($("expFps").value) || 30;
+  const vidFpsChoice = $("expVideoFps")?.value || "original";
   const quality = $("expQuality").value;
   const dims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, res, aspect);
   const lensTag = LENS_PRESETS[state.lens.lens]?.name_ca || "Wide";
-  const outFps = state.webMode ? Math.max(30, reqFps) : Math.round(state.videoMeta.fps || 60);
+  const srcFps = Number(state.videoMeta.fps) || 30;
+  const outFps = vidFpsChoice === "original" ? Math.min(60, Math.max(24, srcFps)) : Number(vidFpsChoice);
   const estBps = computeTargetBitrateBps(dims.width, dims.height, outFps, quality);
   const estMb = (estBps * dur) / 8 / 1048576;
   const estSizeStr = estMb >= 1024 ? `~${(estMb / 1024).toFixed(2)} GB` : `~${Math.round(estMb)} MB`;
 
   if (!state.webMode) {
-    const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} @ ${outFps}fps · ${lensTag}`;
+    const fpsLbl = vidFpsChoice === "original" ? `${srcFps}fps` : `${vidFpsChoice}fps`;
+    const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} @ ${fpsLbl} · ${lensTag}`;
     $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
     return;
   }
@@ -2030,6 +2059,8 @@ function openExportModal() {
   if (!state.videoMeta) return;
   if (state.lens.aspect !== "original") $("expAspect").value = state.lens.aspect;
   else if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
+  const origOpt = $("expVideoFps")?.querySelector('option[value="original"]');
+  if (origOpt) origOpt.textContent = `Original (${state.videoMeta.fps || 30} fps)`;
   updateExportSummary();
   $("exportProgressBox").style.display = "none";
   $("exportDoneBox").style.display = "none";
@@ -2078,7 +2109,8 @@ async function runBrowserMp4Export() {
       videoUrl: state.browserVideoUrl,
       resolution: $("expRes").value,
       aspect: $("expAspect").value,
-      overlayFps: Number($("expFps").value) || 30,
+      videoFps: $("expVideoFps")?.value || "original",
+      overlayFps: Number($("expFps").value) || 15,
       quality: $("expQuality").value,
       codec: $("expCodec").value,
       muteAudio: $("expMute").checked,
@@ -2155,6 +2187,7 @@ async function runVideoExport() {
       mode,
       resolution,
       aspect,
+      video_fps: $("expVideoFps")?.value || "original",
       overlay_fps: Number($("expFps").value),
       trim_start: tStart,
       trim_end: tEnd,
@@ -2416,8 +2449,8 @@ function bindEvents() {
   $("btnLabReset").onclick = () => { state.filters = { ...DEFAULT_FILTERS }; reloadTelemetryWithFilters(); showToast("Filtres GPS restablerts"); };
 
   $("btnOpenExport").onclick = openExportModal;
-  ["expRes", "expAspect", "expMode", "expFps", "expCodec", "expQuality"].forEach((id) => {
-    $(id).onchange = updateExportSummary;
+  ["expRes", "expAspect", "expMode", "expVideoFps", "expFps", "expCodec", "expQuality"].forEach((id) => {
+    if ($(id)) $(id).onchange = updateExportSummary;
   });
   $("btnStartExport").onclick = runVideoExport;
   $("btnCancelExport").onclick = () => { state.exportCancelled = true; };

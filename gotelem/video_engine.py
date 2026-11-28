@@ -301,6 +301,7 @@ class ExportManager:
         mode: str = "mp4",
         resolution: str = "1080p",
         aspect: str = "original",
+        video_fps: str | float | None = "original",
         overlay_fps: float = 30.0,
         trim_start: float = 0.0,
         trim_end: float | None = None,
@@ -486,6 +487,13 @@ class ExportManager:
                 fc = f"{ov_chain}[0:v]{ov_in}overlay=0:0:shortest=1:eof_action=repeat[outv]"
 
             cmd += ["-t", f"{clip_dur:.3f}", "-filter_complex", fc, "-map", "[outv]"]
+            if video_fps and str(video_fps) != "original":
+                try:
+                    vf_num = float(video_fps)
+                    if 10.0 <= vf_num <= 120.0:
+                        cmd += ["-r", f"{vf_num:g}"]
+                except ValueError:
+                    pass
             if not mute_audio and meta["has_audio"]:
                 cmd += ["-map", "0:a:0?", "-c:a", "copy"]
             else:

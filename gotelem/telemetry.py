@@ -574,14 +574,22 @@ def process_telemetry(
         "start_utc": next((p["utc"] for p in points if p.get("utc")), None),
     }
 
-    # High-rate (60 Hz) zero-phase Gaussian smoothed Horizon Lock track + steady auto-zoom envelope
+    # High-rate (60 Hz) Quik-grade Horizon Lock track:
+    # Unwrapped 360-deg optical roll + crisp low-lag micro-denoise (sigma=0.65, preserves fast bump lock!) + steady ±2.2s zoom envelope
     horizon = None
     if raw_grav:
         n_g = len(raw_grav)
         g_t = [round(p["t"], 4) for p in raw_grav]
-        g_r = [float(p["roll"]) for p in raw_grav]
-        rad = 6
-        sigma = 2.2
+        # Unwrap continuous 360-degree angle across ±180 seam before filtering
+        g_r = [float(raw_grav[0]["roll"])]
+        for i in range(1, n_g):
+            v = float(raw_grav[i]["roll"])
+            prev = g_r[-1]
+            diff = ((v - prev + 180.0) % 360.0) - 180.0
+            g_r.append(prev + diff)
+
+        rad = 2
+        sigma = 0.65
         kern = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-rad, rad + 1)]
         ksum = sum(kern)
         kern = [w / ksum for w in kern]
@@ -592,10 +600,10 @@ def process_telemetry(
                 idx = 0 if i + k < 0 else (n_g - 1 if i + k >= n_g else i + k)
                 acc += g_r[idx] * kern[k + rad]
             sm_r.append(round(acc, 3))
-        win = max(12, min(90, int(round(n_g / max(1.0, duration_s) * 1.2))))
-        abs_r = [abs(v) for v in sm_r]
+        win = max(24, min(150, int(round(n_g / max(1.0, duration_s) * 2.2))))
+        abs_r = [min(45.0, abs(((v + 180.0) % 360.0) - 180.0)) for v in sm_r]
         env_raw = [max(abs_r[max(0, i - win):min(n_g, i + win + 1)]) for i in range(n_g)]
-        env_sm = _moving_average(env_raw, max(15, win))
+        env_sm = _moving_average(env_raw, max(25, win))
         zoom_r = [round(max(abs_r[i], env_sm[i]), 2) for i in range(n_g)]
         horizon = {"t": g_t, "roll": sm_r, "zoom_roll": zoom_r}
 

@@ -438,6 +438,21 @@ function seekVideoTo(v, timeSec) {
   });
 }
 
+// Fast exact FPS detector for local GoPro MP4 files in Browser Web Mode (reads only moov!)
+export async function detectMp4VideoFps(file) {
+  try {
+    const { video } = await demuxMp4MediaTracks(file);
+    if (!video?.samples?.length) return 30;
+    const n = video.samples.length;
+    const totalDur = video.samples[n - 1].dtsSec + video.samples[n - 1].durSec;
+    if (totalDur > 0.1) {
+      const fps = n / totalDur;
+      if (fps > 10 && fps < 250) return +fps.toFixed(2);
+    }
+  } catch {}
+  return 30;
+}
+
 // ---- Main Browser Export Entry Point ----
 export async function exportVideoInBrowser({
   state,
@@ -445,6 +460,7 @@ export async function exportVideoInBrowser({
   videoUrl,
   resolution,
   aspect,
+  videoFps,
   overlayFps,
   quality,
   codec,
@@ -459,10 +475,11 @@ export async function exportVideoInBrowser({
 
   const srcW = state.videoMeta?.width || 1920;
   const srcH = state.videoMeta?.height || 1080;
-  const reqFps = Math.min(60, Math.max(15, Number(overlayFps) || 30));
-  // Keep video smooth (>=30fps, up to 60fps) while decoupling Canvas2D HUD updates to 15-20Hz (GoPro GPS is 10Hz!)
-  const outFps = Math.max(30, reqFps);
-  const hudUpdateHz = Math.min(20, reqFps);
+  const srcFps = Math.min(120, Math.max(15, Number(state.videoMeta?.fps) || 30));
+  const outFps = (!videoFps || videoFps === "original")
+    ? Math.min(60, Math.max(24, srcFps))
+    : Math.min(60, Math.max(15, Number(videoFps) || 30));
+  const hudUpdateHz = Math.min(outFps, Math.max(10, Number(overlayFps) || 15));
 
   const reqDims = computeWebExportDimensions(srcW, srcH, resolution, aspect);
   const tStart = Math.max(0, trimStart || 0);

@@ -310,8 +310,14 @@ function decodeGpmfSamplesJs(samples) {
               let gx = dv.getInt16(o) / s, gy = dv.getInt16(o + 2) / s, gz = dv.getInt16(o + 4) / s;
               const n = Math.hypot(gx, gy, gz) || 1;
               gx /= n; gy /= n; gz /= n;
-              const roll = (Math.asin(Math.max(-1, Math.min(1, gx))) * 180) / Math.PI;
-              const pitch = (Math.atan2(gz, Math.max(1e-4, Math.abs(gy))) * 180) / Math.PI;
+              // Exact 3D projected optical horizon roll around lens Z axis: atan2(gx, gy) (pitch-exact & full 360 deg!)
+              const horizMag = Math.hypot(gx, gy);
+              let roll = horizMag > 0.05 ? (Math.atan2(gx, gy) * 180) / Math.PI : 0;
+              if (horizMag < 0.22) {
+                const fade = Math.max(0, (horizMag - 0.05) / 0.17);
+                roll *= fade * fade * (3 - 2 * fade);
+              }
+              const pitch = (Math.atan2(gz, Math.max(1e-4, horizMag)) * 180) / Math.PI;
               grav.push({ t: t0 + (dur * (b + 0.5)) / bins, roll, pitch });
             }
           } else if (k.key === "SCEN" && k.sz === 8 && k.rep > 0) {
@@ -527,39 +533,56 @@ export function processTelemetryBrowser(raw, filters = {}) {
     max_airtime_s: jumps.length ? Math.max(...jumps.map((j) => j.airtime_s)) : 0,
   };
 
-  // High-rate (60 Hz) zero-phase Gaussian smoothed Horizon Lock track + steady auto-zoom envelope
+  // High-rate (60 Hz) Quik-grade Horizon Lock track:
+  // Unwrapped 360-deg optical roll + crisp low-lag micro-denoise (sigma=0.65) + steady ±2.2s zoom envelope
   let horizon = null;
   const rawGrav = raw.grav || [];
   if (rawGrav.length > 2) {
     const ng = rawGrav.length;
     const ht = new Float64Array(ng);
+    const unwrapped = new Float64Array(ng);
+    ht[0] = rawGrav[0].t;
+    unwrapped[0] = rawGrav[0].roll;
+    for (let i = 1; i < ng; i++) {
+      ht[i] = rawGrav[i].t;
+      const prev = unwrapped[i - 1];
+      const diff = ((((rawGrav[i].roll - prev + 180) % 360) + 360) % 360) - 180;
+      unwrapped[i] = prev + diff;
+    }
+
     const hr = new Float32Array(ng);
-    const rad = 6, sigma = 2.2;
+    const rad = 2, sigma = 0.65;
     const kern = [];
     let ksum = 0;
     for (let k = -rad; k <= rad; k++) { const w = Math.exp(-0.5 * (k / sigma) ** 2); kern.push(w); ksum += w; }
     for (let k = 0; k < kern.length; k++) kern[k] /= ksum;
     for (let i = 0; i < ng; i++) {
-      ht[i] = rawGrav[i].t;
       let acc = 0;
       for (let k = -rad; k <= rad; k++) {
         const idx = i + k < 0 ? 0 : i + k >= ng ? ng - 1 : i + k;
-        acc += rawGrav[idx].roll * kern[k + rad];
+        acc += unwrapped[idx] * kern[k + rad];
       }
       hr[i] = acc;
     }
     const durS = Math.max(1, raw.duration_s || ht[ng - 1] || 1);
-    const win = Math.max(12, Math.min(90, Math.round((ng / durS) * 1.2)));
+    const win = Math.max(24, Math.min(150, Math.round((ng / durS) * 2.2)));
     const envRaw = new Array(ng);
     for (let i = 0; i < ng; i++) {
       let mx = 0;
       const lo = Math.max(0, i - win), hi = Math.min(ng - 1, i + win);
-      for (let j = lo; j <= hi; j++) { const av = Math.abs(hr[j]); if (av > mx) mx = av; }
+      for (let j = lo; j <= hi; j++) {
+        const wrapped = ((((hr[j] + 180) % 360) + 360) % 360) - 180;
+        const av = Math.min(45, Math.abs(wrapped));
+        if (av > mx) mx = av;
+      }
       envRaw[i] = mx;
     }
-    const envSm = movingAvg(envRaw, Math.max(15, win));
+    const envSm = movingAvg(envRaw, Math.max(25, win));
     const hz = new Float32Array(ng);
-    for (let i = 0; i < ng; i++) hz[i] = Math.max(Math.abs(hr[i]), envSm[i]);
+    for (let i = 0; i < ng; i++) {
+      const wrapped = ((((hr[i] + 180) % 360) + 360) % 360) - 180;
+      hz[i] = Math.max(Math.min(45, Math.abs(wrapped)), envSm[i]);
+    }
     horizon = { t: ht, roll: hr, zoom_roll: hz };
   }
 

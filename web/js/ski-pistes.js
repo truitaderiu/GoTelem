@@ -20,45 +20,61 @@ export const PISTE_DIFFICULTY = {
   off_piste:    { color: "#ff9100", label_ca: "FORA PISTA", label_en: "OFF-PISTE", rank: 0 },
 };
 
-const _pisteBboxCache = new Map();
+const DIFF_CODE_MAP = {
+  n: "novice",
+  e: "easy",
+  i: "intermediate",
+  a: "advanced",
+  x: "expert",
+  f: "freeride",
+};
 
-function normalizePisteKey(name) {
-  return String(name || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
+const _pisteBboxCache = new Map();
+let _pyreneesDbPromise = null;
+
+async function loadPyreneesOfflineDb() {
+  if (!_pyreneesDbPromise) {
+    _pyreneesDbPromise = fetch("./data/pyrenees_pistes.json")
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+  }
+  return _pyreneesDbPromise;
 }
 
-function groupOsmWaysToPistes(elements) {
-  const groups = new Map();
-  for (const el of elements || []) {
-    if (el.type !== "way" || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
-    const tags = el.tags || {};
-    const rawName = tags.name || tags["piste:name"] || (tags.ref ? `Pista ${tags.ref}` : "");
-    if (!rawName) continue;
-    const diff = (tags["piste:difficulty"] || "intermediate").toLowerCase();
-    const key = normalizePisteKey(rawName);
-    if (!key) continue;
+function queryOfflineDbForBounds(db, s, w, n, e) {
+  if (!db?.bbox || !Array.isArray(db.pistes)) return null;
+  const [bs, bw, bn, be] = db.bbox;
+  // Track must overlap the bundled Pyrenees coverage box
+  if (n < bs || s > bn || e < bw || w > be) return null;
 
+  const groups = new Map();
+  for (const rec of db.pistes) {
+    const [rs, rw, rn, re] = rec.b;
+    if (rn < s || rs > n || re < w || rw > e) continue;
+    const key = normalizePisteKey(rec.n);
+    if (!key) continue;
     let g = groups.get(key);
     if (!g) {
-      g = { key, name: rawName, difficulty: diff, ref: tags.ref || null, polylines: [] };
+      g = {
+        key,
+        name: rec.n,
+        difficulty: DIFF_CODE_MAP[rec.d] || "intermediate",
+        ref: rec.r || null,
+        polylines: [],
+      };
       groups.set(key, g);
     } else {
-      // Prefer accented Catalan spelling if longer/has diacritics
-      if (rawName.length >= g.name.length && /[^\x00-\x7f]/.test(rawName)) g.name = rawName;
-      if (!g.ref && tags.ref) g.ref = tags.ref;
+      if (rec.n.length >= g.name.length && /[^\x00-\x7f]/.test(rec.n)) g.name = rec.n;
+      if (!g.ref && rec.r) g.ref = rec.r;
     }
-    g.polylines.push(el.geometry.map((pt) => [pt.lat, pt.lon]));
+    g.polylines.push(rec.g);
   }
   return [...groups.values()];
 }
 
 export async function fetchSkiPistesForBounds(bounds, isWebMode = false) {
   if (!bounds) return [];
-  const pad = 0.0045;
+  const pad = 0.006;
   const s = +(bounds.min_lat - pad).toFixed(4);
   const w = +(bounds.min_lon - pad).toFixed(4);
   const n = +(bounds.max_lat + pad).toFixed(4);
@@ -66,7 +82,16 @@ export async function fetchSkiPistesForBounds(bounds, isWebMode = false) {
   const cacheKey = `${s},${w},${n},${e}`;
   if (_pisteBboxCache.has(cacheKey)) return _pisteBboxCache.get(cacheKey);
 
-  // Check localStorage cache first (instant reload!)
+  // 1. FAST PATH: Bundled Pyrenees Offline Database (Baqueira, Boi Taull, La Molina, Masella, Grandvalira, Aragon...)
+  // Zero CORS, zero Overpass timeouts, <40ms instant!
+  const pyrDb = await loadPyreneesOfflineDb();
+  const offlineHits = queryOfflineDbForBounds(pyrDb, s, w, n, e);
+  if (offlineHits && offlineHits.length > 0) {
+    _pisteBboxCache.set(cacheKey, offlineHits);
+    return offlineHits;
+  }
+
+  // 2. Check localStorage cache for worldwide resorts outside the Pyrenees
   try {
     const lsRaw = localStorage.getItem(`gotelem_pistes_${cacheKey}`);
     if (lsRaw) {
@@ -80,25 +105,25 @@ export async function fetchSkiPistesForBounds(bounds, isWebMode = false) {
 
   let elements = null;
 
-  // 1. In Local Mode, prefer local Python disk-cached proxy (zero CORS issues, <2ms on cache hit!)
+  // 3. Local Mode disk-cached proxy
   if (!isWebMode) {
     try {
       const resp = await fetch(`/api/pistes?s=${s}&w=${w}&n=${n}&e=${e}`);
       if (resp.ok) {
         const data = await resp.json();
-        if (Array.isArray(data.elements)) elements = data.elements;
+        if (Array.isArray(data.elements) && data.elements.length) elements = data.elements;
       }
     } catch {}
   }
 
-  // 2. Direct browser Overpass fetch (race fast mirrors with timeout!)
+  // 4. Worldwide live Overpass mirrors (CORS-friendly)
   if (!elements) {
-    const query = `[out:json][timeout:12];way["piste:type"="downhill"](${s},${w},${n},${e});out body geom;`;
+    const query = `[out:json][timeout:14];way["piste:type"="downhill"](${s},${w},${n},${e});out body geom;`;
     const body = "data=" + encodeURIComponent(query);
 
     const tryMirror = async (url) => {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 11000);
+      const timer = setTimeout(() => ctrl.abort(), 12000);
       try {
         const resp = await fetch(url, {
           method: "POST",
@@ -123,8 +148,9 @@ export async function fetchSkiPistesForBounds(bounds, isWebMode = false) {
   }
 
   const pistes = groupOsmWaysToPistes(elements);
-  _pisteBboxCache.set(cacheKey, pistes);
+  // NEVER cache empty failures so user can retry cleanly!
   if (pistes.length) {
+    _pisteBboxCache.set(cacheKey, pistes);
     try { localStorage.setItem(`gotelem_pistes_${cacheKey}`, JSON.stringify(pistes)); } catch {}
   }
   return pistes;
@@ -184,7 +210,7 @@ function minPisteCostAtPoint(piste, px, py, headingRad, hasHeading) {
  * Viterbi HMM Map-Matcher + Minimum Dwell-Time Smoothing.
  * Returns array of clean non-flickering intervals: [{ tStart, tEnd, name, difficulty, ref, offPiste }]
  */
-export function matchTrackToPistes(telemetry, pistes, { minHoldSec = 4.0, offPisteDistM = 48 } = {}) {
+export function matchTrackToPistes(telemetry, pistes, { minHoldSec = 4.0, offPisteDistM = 68 } = {}) {
   const pts = telemetry?.points || [];
   if (!pts.length || !pistes?.length) return [];
 

@@ -710,10 +710,16 @@ def _decode_strm(
                         gx, gy, gz = float(sv[0]), float(sv[1]), float(sv[2])
                         norm = math.sqrt(gx * gx + gy * gy + gz * gz) or 1.0
                         gx /= norm; gy /= norm; gz /= norm
-                        # Hero 11 GRAV: gx=lateral, gy=vertical (~+1 upright), gz=forward/back
-                        # Pitch-invariant roll/carving lean angle via asin(gx) so looking down never explodes roll!
-                        roll_deg = math.degrees(math.asin(max(-1.0, min(1.0, gx))))
-                        pitch_deg = math.degrees(math.atan2(gz, max(1e-4, abs(gy))))
+                        # Hero 11 GRAV: gx=lateral, gy=vertical (+1 upright), gz=forward/back
+                        # Exact 3D projected optical horizon roll around the lens Z axis: atan2(gx, gy)
+                        # (works at ANY pitch angle AND full 360 deg flips; smooth fade only when pointing >80 deg straight down!)
+                        horiz_mag = math.hypot(gx, gy)
+                        raw_roll = math.degrees(math.atan2(gx, gy)) if horiz_mag > 0.05 else 0.0
+                        if horiz_mag < 0.22:
+                            fade = max(0.0, (horiz_mag - 0.05) / 0.17)
+                            raw_roll *= fade * fade * (3.0 - 2.0 * fade)
+                        roll_deg = raw_roll
+                        pitch_deg = math.degrees(math.atan2(gz, max(1e-4, horiz_mag)))
                         grav_points.append({
                             "t": round(t0 + dur * (b + 0.5) / bins, 5),
                             "gx": round(gx, 4),

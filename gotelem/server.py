@@ -258,7 +258,7 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "2.4.0",
+                        "version": "2.5.0",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),
@@ -440,6 +440,7 @@ def make_handler(state: GoTelemState):
                         mode=data.get("mode", "mp4"),
                         resolution=data.get("resolution", "1080p"),
                         aspect=data.get("aspect", "original"),
+                        video_fps=data.get("video_fps", "original"),
                         overlay_fps=float(data.get("overlay_fps", 30.0)),
                         trim_start=float(data.get("trim_start", 0.0)),
                         trim_end=data.get("trim_end"),
