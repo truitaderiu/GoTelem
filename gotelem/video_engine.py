@@ -491,15 +491,15 @@ class ExportManager:
             else:
                 cmd += ["-an"]
 
-            cq_map = {"ultra": "16", "high": "20", "medium": "25"}
-            cq = cq_map.get(quality, "20")
+            cq_map = {"ultra": "15", "high": "19", "medium": "24"}
+            cq = cq_map.get(quality, "19")
             use_hevc = (codec == "hevc") or (out_w > 4096) or (out_h > 4096)
             v_enc = hw["hevc_encoder"] if use_hevc else hw["encoder"]
             cmd += ["-c:v", v_enc]
             if not use_cuda_pipeline and not (use_lens_lut and hw["hwaccel"] == "cuda"):
                 cmd += ["-pix_fmt", "yuv420p"]
             if "nvenc" in v_enc:
-                nv_preset = "p4" if quality == "ultra" else "p1"
+                nv_preset = "p4" if quality == "ultra" else "p2"
                 cmd += ["-preset", nv_preset, "-rc", "vbr", "-cq", cq, "-b:v", "0"]
             elif "videotoolbox" in v_enc:
                 vt_q = "75" if quality == "ultra" else ("65" if quality == "high" else "52")

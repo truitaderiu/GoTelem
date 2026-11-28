@@ -334,18 +334,23 @@ async function selectDecoderConfig(videoTrack) {
   return null;
 }
 
-// ---- Probe Best Supported Hardware WebCodecs Encoder Config ----
+// ---- Probe Best Supported Hardware WebCodecs Encoder Config (High-Bitrate Quality First!) ----
 export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec) {
   if (typeof VideoEncoder === "undefined") return null;
 
-  const qualityMult = quality === "ultra" ? 0.22 : quality === "high" ? 0.13 : 0.08;
-  const calcBitrate = (w, h) => Math.max(2_500_000, Math.min(55_000_000, Math.round(w * h * fps * qualityMult)));
+  // High-action outdoor/snow bitrates scaled cleanly by pixel area & fps (4K30 Ultra ~95 Mbps, High ~58 Mbps, Med ~32 Mbps)
+  const areaScale = (w, h) => Math.max(0.18, (w * h) / (3840 * 2160));
+  const fpsScale = fps >= 50 ? 1.35 : 1.0;
+  const base4k30 = quality === "ultra" ? 95_000_000 : quality === "high" ? 58_000_000 : 32_000_000;
+  const calcBitrate = (w, h) => Math.max(8_000_000, Math.min(130_000_000, Math.round(base4k30 * areaScale(w, h) * fpsScale)));
+
+  // Constant-QP quantizer targets (like FFmpeg CRF/CQ: lower = sharper detail on snow & trees!)
+  const targetQp = quality === "ultra" ? 17 : quality === "high" ? 21 : 26;
 
   const h264Candidates = [
     "avc1.640034", // High L5.2 (4K60)
-    "avc1.4d0034", // Main L5.2 (widely hardware-supported on Windows MFT/NVENC!)
-    "avc1.420034", // Baseline L5.2
     "avc1.640033", // High L5.1 (4K30)
+    "avc1.4d0034", // Main L5.2
     "avc1.4d0033", // Main L5.1
     "avc1.64002a", // High L4.2 (1080p60)
     "avc1.4d002a", // Main L4.2
@@ -356,31 +361,46 @@ export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec
     ? [...hevcCandidates, ...h264Candidates]
     : [...h264Candidates, ...hevcCandidates];
 
-  // Prioritize HARDWARE acceleration across all codecs BEFORE ever falling back to CPU software encoder!
+  // ALWAYS prioritize latencyMode: "quality" (NEVER "realtime" WebRTC mode which crushes 4K snow to ~7 Mbps!)
+  // and bitrateMode: "quantizer" (constant sharp quality) or "variable" (high VBR bitrate).
   const scales = [1.0, 0.85, 0.75, 0.5];
   for (const sc of scales) {
     const w = Math.max(2, Math.round(reqW * sc) & ~1);
     const h = Math.max(2, Math.round(reqH * sc) & ~1);
     const bitrate = calcBitrate(w, h);
     for (const hwMode of ["prefer-hardware", "no-preference"]) {
-      for (const latencyMode of ["realtime", "quality"]) {
-        for (const codec of codecOrder) {
-          const cfg = {
-            codec,
-            width: w,
-            height: h,
-            framerate: fps,
-            bitrate,
-            hardwareAcceleration: hwMode,
-            latencyMode,
-            ...(codec.startsWith("avc1") ? { avc: { format: "avc" } } : {}),
-          };
-          try {
-            const sup = await VideoEncoder.isConfigSupported(cfg);
-            if (sup?.supported) {
-              return { config: sup.config || cfg, width: w, height: h, codec, hwMode, latencyMode };
-            }
-          } catch {}
+      for (const latencyMode of ["quality", "realtime"]) {
+        for (const bitrateMode of ["quantizer", "variable", "constant"]) {
+          for (const codec of codecOrder) {
+            const isAvc = codec.startsWith("avc1");
+            if (bitrateMode === "quantizer" && !isAvc) continue;
+            const cfg = {
+              codec,
+              width: w,
+              height: h,
+              framerate: fps,
+              hardwareAcceleration: hwMode,
+              latencyMode,
+              bitrateMode,
+              ...(bitrateMode === "quantizer" ? {} : { bitrate }),
+              ...(isAvc ? { avc: { format: "avc" } } : {}),
+            };
+            try {
+              const sup = await VideoEncoder.isConfigSupported(cfg);
+              if (sup?.supported) {
+                return {
+                  config: sup.config || cfg,
+                  width: w,
+                  height: h,
+                  codec,
+                  hwMode,
+                  latencyMode,
+                  bitrateMode,
+                  quantizer: bitrateMode === "quantizer" ? targetQp : null,
+                };
+              }
+            } catch {}
+          }
         }
       }
     }
@@ -453,7 +473,7 @@ export async function exportVideoInBrowser({
     throw new Error("El navegador no suporta WebCodecs MP4 (usa Chrome/Edge actualitzat o el servidor local start_gotelem.bat).");
   }
 
-  const { width: outW, height: outH, config: encConfig, codec: chosenCodec, hwMode } = encChoice;
+  const { width: outW, height: outH, config: encConfig, codec: chosenCodec, hwMode, bitrateMode, quantizer } = encChoice;
 
   // Render HUD at max 1920px long edge (4x fewer CPU pixels at 4K, razor-sharp when GPU-upscaled!)
   const hudScale = Math.min(1.0, 1920 / Math.max(outW, outH));
@@ -493,8 +513,12 @@ export async function exportVideoInBrowser({
   encoder.configure(encConfig);
 
   const frameDurUs = Math.round(1_000_000 / outFps);
-  const keyInterval = outFps * 2;
+  // 1-second GOP (like native GoPro) prevents macroblock drift on high-speed snow footage & makes scrubbing instant!
+  const keyInterval = outFps;
   let lastHudBucket = -1;
+  const encodeExtraOpts = (quantizer !== null && chosenCodec.startsWith("avc1"))
+    ? { avc: { quantizer } }
+    : {};
 
   const renderCompositeAndEncode = async (srcDrawable, sw, sh, tVideoSec, frameIdx) => {
     if (encoderError) throw encoderError;
@@ -531,7 +555,7 @@ export async function exportVideoInBrowser({
     }
 
     const vf = new VideoFrame(frameSource, { timestamp: frameIdx * frameDurUs, duration: frameDurUs });
-    encoder.encode(vf, { keyFrame: (frameIdx % keyInterval) === 0 });
+    encoder.encode(vf, { keyFrame: (frameIdx % keyInterval) === 0, ...encodeExtraOpts });
     vf.close();
   };
 

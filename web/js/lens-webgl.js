@@ -301,6 +301,7 @@ export class WebGLLensRenderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     if (this._hudW === hudCanvas.width && this._hudH === hudCanvas.height && this._hudW > 0) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
     } else {
