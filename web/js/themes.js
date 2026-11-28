@@ -304,6 +304,48 @@ export function sampleTelemetryAt(telemetry, tSec) {
   };
 }
 
+// High-rate 60Hz Catmull-Rom cubic Hermite lookup for silk-smooth Horizon Lock (zero 10Hz kinks!)
+export function sampleHorizonAt(telemetry, tSec) {
+  const hz = telemetry?.horizon;
+  if (!hz || !hz.t || hz.t.length < 2) {
+    const s = sampleTelemetryAt(telemetry, tSec);
+    const r = s?.roll || 0;
+    return { roll: r, zoomRoll: Math.abs(r) };
+  }
+  const ts = hz.t;
+  const rs = hz.roll;
+  const zs = hz.zoom_roll;
+  const n = ts.length;
+  if (tSec <= ts[0]) return { roll: rs[0], zoomRoll: zs ? zs[0] : Math.abs(rs[0]) };
+  if (tSec >= ts[n - 1]) return { roll: rs[n - 1], zoomRoll: zs ? zs[n - 1] : Math.abs(rs[n - 1]) };
+
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (ts[mid] <= tSec) lo = mid;
+    else hi = mid;
+  }
+  const dt = ts[hi] - ts[lo];
+  const u = dt > 1e-6 ? Math.max(0, Math.min(1, (tSec - ts[lo]) / dt)) : 0;
+
+  // Catmull-Rom cubic spline (C1 continuous angular velocity -> zero step jitter!)
+  const p0 = rs[Math.max(0, lo - 1)];
+  const p1 = rs[lo];
+  const p2 = rs[hi];
+  const p3 = rs[Math.min(n - 1, hi + 1)];
+  const u2 = u * u, u3 = u2 * u;
+  const roll = 0.5 * (
+    (2 * p1) +
+    (-p0 + p2) * u +
+    (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 +
+    (-p0 + 3 * p1 - 3 * p2 + p3) * u3
+  );
+  const zoomRoll = zs
+    ? Math.max(Math.abs(roll), zs[lo] + (zs[hi] - zs[lo]) * u)
+    : Math.abs(roll);
+  return { roll, zoomRoll };
+}
+
 // O(1) prefix-max cache per (telemetry, field) — eliminates O(N) scans per widget per frame!
 const _peakPrefixCache = new WeakMap();
 

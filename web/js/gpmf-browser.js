@@ -302,9 +302,10 @@ function decodeGpmfSamplesJs(samples) {
           } else if (k.key === "GRAV" && k.sz === 6) {
             streams_found.add("GRAV");
             const s = (scal && scal[0]) || 32767;
-            const bins = Math.min(20, k.rep);
+            // Preserve FULL native 60 Hz frame-exact GRAV stream for silk-smooth Horizon Lock!
+            const bins = Math.min(60, k.rep);
             for (let b = 0; b < bins; b++) {
-              const j = Math.min(k.rep - 1, Math.floor((b * k.rep) / bins));
+              const j = Math.min(k.rep - 1, Math.max(0, Math.round(((b + 0.5) * k.rep) / bins - 0.5)));
               const o = k.pstart + j * 6;
               let gx = dv.getInt16(o) / s, gy = dv.getInt16(o + 2) / s, gz = dv.getInt16(o + 4) / s;
               const n = Math.hypot(gx, gy, gz) || 1;
@@ -526,6 +527,42 @@ export function processTelemetryBrowser(raw, filters = {}) {
     max_airtime_s: jumps.length ? Math.max(...jumps.map((j) => j.airtime_s)) : 0,
   };
 
+  // High-rate (60 Hz) zero-phase Gaussian smoothed Horizon Lock track + steady auto-zoom envelope
+  let horizon = null;
+  const rawGrav = raw.grav || [];
+  if (rawGrav.length > 2) {
+    const ng = rawGrav.length;
+    const ht = new Float64Array(ng);
+    const hr = new Float32Array(ng);
+    const rad = 6, sigma = 2.2;
+    const kern = [];
+    let ksum = 0;
+    for (let k = -rad; k <= rad; k++) { const w = Math.exp(-0.5 * (k / sigma) ** 2); kern.push(w); ksum += w; }
+    for (let k = 0; k < kern.length; k++) kern[k] /= ksum;
+    for (let i = 0; i < ng; i++) {
+      ht[i] = rawGrav[i].t;
+      let acc = 0;
+      for (let k = -rad; k <= rad; k++) {
+        const idx = i + k < 0 ? 0 : i + k >= ng ? ng - 1 : i + k;
+        acc += rawGrav[idx].roll * kern[k + rad];
+      }
+      hr[i] = acc;
+    }
+    const durS = Math.max(1, raw.duration_s || ht[ng - 1] || 1);
+    const win = Math.max(12, Math.min(90, Math.round((ng / durS) * 1.2)));
+    const envRaw = new Array(ng);
+    for (let i = 0; i < ng; i++) {
+      let mx = 0;
+      const lo = Math.max(0, i - win), hi = Math.min(ng - 1, i + win);
+      for (let j = lo; j <= hi; j++) { const av = Math.abs(hr[j]); if (av > mx) mx = av; }
+      envRaw[i] = mx;
+    }
+    const envSm = movingAvg(envRaw, Math.max(15, win));
+    const hz = new Float32Array(ng);
+    for (let i = 0; i < ng; i++) hz[i] = Math.max(Math.abs(hr[i]), envSm[i]);
+    horizon = { t: ht, roll: hr, zoom_roll: hz };
+  }
+
   return {
     camera_model: raw.camera_model || "GoPro",
     gps_source: raw.gps_source || "NONE",
@@ -551,6 +588,7 @@ export function processTelemetryBrowser(raw, filters = {}) {
     highlights: { events, jumps, glitch_zones: [] },
     bounds: points.length ? { min_lat: Math.min(...smLat), max_lat: Math.max(...smLat), min_lon: Math.min(...smLon), max_lon: Math.max(...smLon) } : null,
     raw_track: rawGps.filter((_, i) => i % Math.max(1, Math.floor(n / 350)) === 0).map((p, idx) => ({ t: p.t, lat: p.lat, lon: p.lon, alt: p.alt, ok: validMask[idx * Math.max(1, Math.floor(n / 350))] ?? true })),
+    horizon,
     points,
   };
 }
@@ -630,6 +668,10 @@ export function createDemoTelemetryRaw() {
     else if (isLand1) { g = 2.65; gMax = 2.85; }
     else if (isLand2) { g = 2.25; gMax = 2.40; }
     accl.push({ t, x: carve * 1.15, y: 0.25 * Math.cos(t * 0.7), z: g, g, g_min: gMin, g_max: gMax });
+  }
+  for (let i = 0; i < 3600; i++) {
+    const t = i / 60;
+    const carve = Math.sin(t * 0.95);
     grav.push({ t, roll: carve * 34, pitch: -14 + 4 * Math.sin(t * 0.4) });
   }
   for (let s = 0; s < 60; s++) {

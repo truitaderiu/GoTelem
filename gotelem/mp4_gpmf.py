@@ -701,10 +701,11 @@ def _decode_strm(
             rows = _decode_simple_values(typ, sz, rep, val_bytes)
             if isinstance(rows, list) and rows:
                 n = len(rows)
-                bins = min(20, n)
-                step = n / bins
+                # Preserve FULL native frame-exact GRAV rate (up to 60 Hz!) for silk-smooth Horizon Lock
+                bins = min(60, n)
                 for b in range(bins):
-                    sv = _apply_scale(rows[min(int(b * step), n - 1)], scal)
+                    j = min(n - 1, max(0, int(round((b + 0.5) * n / bins - 0.5))))
+                    sv = _apply_scale(rows[j], scal)
                     if isinstance(sv, (tuple, list)) and len(sv) >= 3:
                         gx, gy, gz = float(sv[0]), float(sv[1]), float(sv[2])
                         norm = math.sqrt(gx * gx + gy * gy + gz * gz) or 1.0
@@ -714,11 +715,11 @@ def _decode_strm(
                         roll_deg = math.degrees(math.asin(max(-1.0, min(1.0, gx))))
                         pitch_deg = math.degrees(math.atan2(gz, max(1e-4, abs(gy))))
                         grav_points.append({
-                            "t": round(t0 + dur * (b + 0.5) / bins, 4),
+                            "t": round(t0 + dur * (b + 0.5) / bins, 5),
                             "gx": round(gx, 4),
                             "gy": round(gy, 4),
                             "gz": round(gz, 4),
-                            "roll": round(roll_deg, 2),
+                            "roll": round(roll_deg, 3),
                             "pitch": round(pitch_deg, 2),
                         })
 

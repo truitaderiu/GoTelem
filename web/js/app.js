@@ -1,7 +1,7 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
 import { t } from "./i18n.js";
-import { THEMES, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt } from "./themes.js";
+import { THEMES, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js";
 import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js";
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js";
@@ -333,8 +333,8 @@ function drawCurrentHud() {
     const srcEl = isDemo ? demoBgCanvas : videoEl;
     const srcW = isDemo ? demoBgCanvas.width : (videoEl.videoWidth || state.videoMeta?.width || 3840);
     const srcH = isDemo ? demoBgCanvas.height : (videoEl.videoHeight || state.videoMeta?.height || 3360);
-    const smp = sampleTelemetryAt(state.telemetry, state.currentTime + (state.global.timeSyncMs || 0) / 1000);
-    const ok = lensRenderer.render(srcEl, Math.round(lw * dpr), Math.round(lh * dpr), srcW, srcH, state.lens, smp?.roll || 0);
+    const hz = sampleHorizonAt(state.telemetry, state.currentTime + (state.global.timeSyncMs || 0) / 1000);
+    const ok = lensRenderer.render(srcEl, Math.round(lw * dpr), Math.round(lh * dpr), srcW, srcH, state.lens, hz.roll, false, hz.zoomRoll);
     if (ok) {
       lensCanvas.style.display = "block";
       videoEl.style.opacity = "0";
@@ -1929,8 +1929,8 @@ function buildRollKeyframes(trimStart, trimEnd) {
   const kfs = [];
   for (let rel = 0; rel <= dur + 0.01; rel += step) {
     const tAbs = Math.min(trimEnd, trimStart + rel);
-    const smp = sampleTelemetryAt(state.telemetry, tAbs + syncS);
-    const clamped = Math.max(-maxAbs, Math.min(maxAbs, smp?.roll || 0));
+    const hz = sampleHorizonAt(state.telemetry, tAbs + syncS);
+    const clamped = Math.max(-maxAbs, Math.min(maxAbs, hz.roll || 0));
     kfs.push([Number(rel.toFixed(3)), Number((offsetDeg + clamped).toFixed(2))]);
   }
   return kfs;

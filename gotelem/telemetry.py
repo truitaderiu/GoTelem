@@ -574,6 +574,31 @@ def process_telemetry(
         "start_utc": next((p["utc"] for p in points if p.get("utc")), None),
     }
 
+    # High-rate (60 Hz) zero-phase Gaussian smoothed Horizon Lock track + steady auto-zoom envelope
+    horizon = None
+    if raw_grav:
+        n_g = len(raw_grav)
+        g_t = [round(p["t"], 4) for p in raw_grav]
+        g_r = [float(p["roll"]) for p in raw_grav]
+        rad = 6
+        sigma = 2.2
+        kern = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-rad, rad + 1)]
+        ksum = sum(kern)
+        kern = [w / ksum for w in kern]
+        sm_r = []
+        for i in range(n_g):
+            acc = 0.0
+            for k in range(-rad, rad + 1):
+                idx = 0 if i + k < 0 else (n_g - 1 if i + k >= n_g else i + k)
+                acc += g_r[idx] * kern[k + rad]
+            sm_r.append(round(acc, 3))
+        win = max(12, min(90, int(round(n_g / max(1.0, duration_s) * 1.2))))
+        abs_r = [abs(v) for v in sm_r]
+        env_raw = [max(abs_r[max(0, i - win):min(n_g, i + win + 1)]) for i in range(n_g)]
+        env_sm = _moving_average(env_raw, max(15, win))
+        zoom_r = [round(max(abs_r[i], env_sm[i]), 2) for i in range(n_g)]
+        horizon = {"t": g_t, "roll": sm_r, "zoom_roll": zoom_r}
+
     return {
         "camera_model": raw.get("camera_model", "GoPro"),
         "gps_source": raw.get("gps_source", "NONE"),
@@ -610,6 +635,7 @@ def process_telemetry(
         "highlights": highlights,
         "bounds": bounds,
         "raw_track": raw_track,
+        "horizon": horizon,
         "points": points,
     }
 

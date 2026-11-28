@@ -316,7 +316,7 @@ export class WebGLLensRenderer {
     this._hasHud = false;
   }
 
-  render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0, forceUpload = false) {
+  render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0, forceUpload = false, smoothZoomRollDeg = null) {
     if (!this.ready || !sourceEl) return false;
     const isVideo = sourceEl.tagName === "VIDEO";
     if (isVideo && sourceEl.readyState < 2) return false;
@@ -366,16 +366,19 @@ export class WebGLLensRenderer {
     const preset = LENS_PRESETS[cfg.lens] || LENS_PRESETS.wide;
 
     let rollDeg = cfg.rollOffsetDeg || 0;
+    let zoomRollDeg = Math.abs(rollDeg);
     if (cfg.lens === "linear_horizon") {
-      let lockRoll = liveRollDeg;
-      if (cfg.horizonLockMode === "45") lockRoll = Math.max(-45, Math.min(45, lockRoll));
-      else if (cfg.horizonLockMode === "25") lockRoll = Math.max(-25, Math.min(25, lockRoll));
+      const maxAbs = cfg.horizonLockMode === "45" ? 45 : cfg.horizonLockMode === "25" ? 25 : 360;
+      const lockRoll = Math.max(-maxAbs, Math.min(maxAbs, liveRollDeg));
       // Positive Hero 11 GRAV roll = camera tilted CW = image horizon tilted CCW;
       // in inverse-mapping NDC (+y up), +rollRad samples CCW-rotated source to rotate output CW back to level!
       rollDeg += lockRoll;
+      const envRoll = smoothZoomRollDeg !== null ? Math.min(maxAbs, Math.abs(smoothZoomRollDeg)) : Math.abs(lockRoll);
+      zoomRollDeg = Math.max(Math.abs(rollDeg), Math.abs(cfg.rollOffsetDeg || 0) + envRoll);
     }
     const rollRad = (rollDeg * Math.PI) / 180;
-    const autoZoom = cfg.autoZoom && Math.abs(rollRad) > 0.005 ? computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) : 1.0;
+    const zoomRollRad = (zoomRollDeg * Math.PI) / 180;
+    const autoZoom = cfg.autoZoom ? computeAutoZoomForRoll(srcAspect, dstAspect, zoomRollRad) : 1.0;
 
     gl.uniform1i(this.u.tex, 0);
     gl.uniform1i(this.u.hudTex, 1);

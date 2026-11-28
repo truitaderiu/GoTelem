@@ -7,7 +7,7 @@
 import { Mp4Muxer } from "./mp4-muxer.js";
 import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js";
 import { renderHudFrame, prewarmMapTiles } from "./gauges.js";
-import { sampleTelemetryAt } from "./themes.js";
+import { sampleHorizonAt } from "./themes.js";
 
 // ---- Exact Output Dimensions Calculator (matches Python backend compute_output_dimensions) ----
 export function computeWebExportDimensions(srcW, srcH, resolution = "1080p", aspect = "original") {
@@ -540,8 +540,8 @@ export async function exportVideoInBrowser({
 
     let frameSource;
     if (useGpuComposite) {
-      const smp = sampleTelemetryAt(state.telemetry, tVideoSec + (state.global.timeSyncMs || 0) / 1000);
-      offLensRenderer.render(srcDrawable, outW, outH, sw, sh, exportLensCfg, smp?.roll || 0, true);
+      const hz = sampleHorizonAt(state.telemetry, tVideoSec + (state.global.timeSyncMs || 0) / 1000);
+      offLensRenderer.render(srcDrawable, outW, outH, sw, sh, exportLensCfg, hz.roll, true, hz.zoomRoll);
       frameSource = offLensCanvas;
     } else {
       const srcAr = sw / Math.max(1, sh);
