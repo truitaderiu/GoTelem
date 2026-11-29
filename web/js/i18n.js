@@ -74,7 +74,7 @@ export const I18N = {
     duplicateWidget: "Duplicar",
     bringFront: "Al davant",
     sendBack: "Al darrere",
-    shortcutsHint: "Espai: Play · F: Pantalla completa · [/]: Clip · I/O: Retall · ←/→: Frame · G: Imant · H: Net · Ctrl+Z: Desfer",
+    shortcutsHint: "Espai/K: Play · J/L: ±2s/Vel · ←/→: Frame · Shift+←/→: ±1s · I/O: Retall · Alt+←/→: Capçal ±1f · S: Dividir · N: Nou retall · F: Pantalla compl. · [/]: Clip · G/H/1-4 · ?",
   },
   en: {
     appSubtitle: "Open Source GoPro Telemetry Studio",
@@ -149,7 +149,7 @@ export const I18N = {
     duplicateWidget: "Duplicate",
     bringFront: "Front",
     sendBack: "Back",
-    shortcutsHint: "Space: Play · F: Fullscreen · [/]: Clip · I/O: Trim · ←/→: Frame · G: Snap · H: Clean · Ctrl+Z: Undo",
+    shortcutsHint: "Space/K: Play · J/L: ±2s/Rate · ←/→: Frame · Shift+←/→: ±1s · I/O: Trim · Alt+←/→: Nudge ±1f · S: Split · N: New Cut · F: Fullscreen · [/]: Clip · G/H/1-4 · ?",
   },
 };
 

@@ -1247,13 +1247,26 @@ input[type="color"] {
   flex-direction: column;
   align-items: stretch;
   gap: 5px;
+  max-width: calc(100% - 14px);
+  padding: 5px 8px;
 }
 
 .transport-controls-row {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.transport-controls-row::-webkit-scrollbar {
+  display: none;
+}
+
+.transport-controls-row .btn,
+.transport-controls-row select {
+  flex-shrink: 0;
 }
 
 .fs-scrub-row {
@@ -1719,4 +1732,128 @@ input[type="color"] {
   flex-direction: column;
   justify-content: space-between;
   gap: 12px;
+}
+
+/* Multi-Segment Trim Pills & Shortcuts Bar (v3.1) */
+.segment-pills-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 460px;
+}
+
+.segment-pills-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.seg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+
+.seg-pill-del {
+  background: transparent;
+  border: none;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 10px;
+  line-height: 1;
+}
+
+.seg-pill-del:hover {
+  opacity: 1;
+  color: var(--hot);
+}
+
+.seg-total-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+.shortcuts-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.shortcuts-bar span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.sc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3.5px 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.sc-row:last-child {
+  border-bottom: none;
+}
+
+.sc-row kbd {
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.safe-mask-layer {
+  z-index: 1;
+}
+
+#widgetHandlesLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
 }

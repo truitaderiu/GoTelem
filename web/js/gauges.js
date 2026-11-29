@@ -14,8 +14,8 @@ import {
   drawHaloText,
   fitFontSize,
   roundedOrChamferPath,
-} from "./themes.js?v=300";
-import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=300";
+} from "./themes.js?v=310";
+import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=310";
 
 const logoBitmapCache = new Map();
 function getCustomLogoImage(dataUrl) {
@@ -220,6 +220,7 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
     videoTime: videoTimeSec,
     trimStart: state.trimStart || 0,
     trimEnd: state.trimEnd || telemetry.duration_s || 0,
+    segments: state.segments || null,
     units,
     unitSystem: state.global.unitSystem || "metric",
     lang: state.lang || "ca",
@@ -1762,9 +1763,9 @@ const RENDERERS = {
     ctx.restore();
   },
 
-  // 18. GPS Real-Time Clock & Custom-Range Stopwatch!
+      // 18. GPS Real-Time Clock & Custom-Range Stopwatch (Priority modes + Pure White text + Custom label!)
   time_stopwatch(ctx, w, h, rc) {
-    const { smp, videoTime, trimStart, trimEnd, theme, props, halo, snowBoost } = rc;
+    const { smp, videoTime, trimStart, trimEnd, segments, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
     clipInsidePlate(ctx, w, h, theme);
@@ -1772,23 +1773,48 @@ const RENDERERS = {
     const padL = Math.max(12, w * 0.065);
     const padR = Math.max(10, w * 0.055);
     const availW = Math.max(20, w - padL - padR);
-    const mode = props.mode || "both"; // both | stopwatch | clock
+    const rawMode = props.mode || "both_stopwatch";
+    const mode = rawMode === "both" ? "both_stopwatch" : rawMode; // both_stopwatch | both_clock | stopwatch | clock
     const useTrim = props.useTrim !== false;
-    const tStart = useTrim ? trimStart : (Number(props.startSec) || 0);
-    const rawStop = useTrim ? trimEnd : (Number(props.stopSec) || 0);
-    const tStop = rawStop > tStart ? rawStop : Infinity;
 
-    // Clamped stopwatch: 0 before start, counts live during [start, stop], freezes at stop!
+    // Clamped / multi-segment continuous stopwatch
     let runSec = 0;
     let swStatus = "";
-    if (videoTime < tStart) {
-      runSec = 0;
-      swStatus = "READY";
-    } else if (videoTime >= tStop) {
-      runSec = tStop - tStart;
-      swStatus = "FINISH";
+    if (useTrim && Array.isArray(segments) && segments.length > 1) {
+      const sorted = [...segments].sort((a, b) => a.start - b.start);
+      let accum = 0;
+      let matched = false;
+      for (const seg of sorted) {
+        if (videoTime < seg.start) {
+          runSec = accum;
+          swStatus = accum === 0 ? "READY" : "";
+          matched = true;
+          break;
+        }
+        if (videoTime <= seg.end) {
+          runSec = accum + (videoTime - seg.start);
+          matched = true;
+          break;
+        }
+        accum += Math.max(0, seg.end - seg.start);
+      }
+      if (!matched) {
+        runSec = accum;
+        swStatus = "FINISH";
+      }
     } else {
-      runSec = videoTime - tStart;
+      const tStart = useTrim ? trimStart : (Number(props.startSec) || 0);
+      const rawStop = useTrim ? trimEnd : (Number(props.stopSec) || 0);
+      const tStop = rawStop > tStart ? rawStop : Infinity;
+      if (videoTime < tStart) {
+        runSec = 0;
+        swStatus = "READY";
+      } else if (videoTime >= tStop) {
+        runSec = tStop - tStart;
+        swStatus = "FINISH";
+      } else {
+        runSec = videoTime - tStart;
+      }
     }
 
     // Real-time GPS UTC clock + timezone offset
@@ -1803,21 +1829,36 @@ const RENDERERS = {
       }
     }
 
-    const swText = `${swStatus ? swStatus + " " : ""}${formatTimeMMSS(runSec, props.showMs !== false)}`;
+    const customPrefix = props.runLabel === undefined ? "RUN" : String(props.runLabel).trim();
+    const timeDigits = formatTimeMMSS(runSec, props.showMs !== false);
+    const swCore = swStatus ? `${swStatus} ${timeDigits}` : timeDigits;
+    const swFull = customPrefix ? `${customPrefix} ${swCore}` : swCore;
+
+    // Pure crisp white regardless of global or widget accent color!
+    const primaryWhite = "#FFFFFF";
+    const secondaryWhite = "rgba(255, 255, 255, 0.78)";
 
     if (mode === "clock") {
-      const cf = fitFontSize(ctx, wallClock, availW, h * 0.40, 8.5, "800", theme.fontMono);
-      drawHaloText(ctx, "GPS REAL-TIME", padL, h * 0.26, { color: theme.muted, font: `700 ${Math.max(7.5, h * 0.16)}px ${theme.fontUi}`, baseline: "middle", halo });
-      drawHaloText(ctx, wallClock, padL, h * 0.66, { color: theme.accent, font: `800 ${cf}px ${theme.fontMono}`, baseline: "middle", halo });
+      const cf = fitFontSize(ctx, wallClock, availW, h * 0.42, 5.5, "800", theme.fontMono);
+      drawHaloText(ctx, "GPS REAL-TIME", padL, h * 0.25, { color: secondaryWhite, font: `700 ${Math.max(6, h * 0.16)}px ${theme.fontUi}`, baseline: "middle", halo });
+      drawHaloText(ctx, wallClock, padL, h * 0.66, { color: primaryWhite, font: `800 ${cf}px ${theme.fontMono}`, baseline: "middle", halo });
     } else if (mode === "stopwatch") {
-      const sf = fitFontSize(ctx, swText, availW, h * 0.45, 9.5, "800", theme.fontMono);
-      drawHaloText(ctx, "STOPWATCH", padL, h * 0.25, { color: theme.muted, font: `700 ${Math.max(7.5, h * 0.16)}px ${theme.fontUi}`, baseline: "middle", halo });
-      drawHaloText(ctx, swText, padL, h * 0.66, { color: swStatus === "FINISH" ? theme.good : theme.accent, font: `800 ${sf}px ${theme.fontMono}`, baseline: "middle", halo });
+      const topLbl = customPrefix || "STOPWATCH";
+      const sf = fitFontSize(ctx, swCore, availW, h * 0.46, 6, "800", theme.fontMono);
+      drawHaloText(ctx, topLbl, padL, h * 0.25, { color: secondaryWhite, font: `700 ${Math.max(6, h * 0.16)}px ${theme.fontUi}`, baseline: "middle", halo });
+      drawHaloText(ctx, swCore, padL, h * 0.66, { color: primaryWhite, font: `800 ${sf}px ${theme.fontMono}`, baseline: "middle", halo });
+    } else if (mode === "both_clock") {
+      // Prioritize Clock (Large top) + Stopwatch (Secondary bottom)
+      const cf = fitFontSize(ctx, wallClock, availW, h * 0.36, 5.5, "800", theme.fontMono);
+      const sf = fitFontSize(ctx, swFull, availW, h * 0.23, 5.5, "700", theme.fontMono);
+      drawHaloText(ctx, wallClock, padL, h * 0.34, { color: primaryWhite, font: `800 ${cf}px ${theme.fontMono}`, baseline: "middle", halo });
+      drawHaloText(ctx, swFull, padL, h * 0.73, { color: secondaryWhite, font: `700 ${sf}px ${theme.fontMono}`, baseline: "middle", halo });
     } else {
-      const cf = fitFontSize(ctx, wallClock, availW, h * 0.23, 7.5, "700", theme.fontMono);
-      const sf = fitFontSize(ctx, `RUN ${swText}`, availW, h * 0.36, 8.5, "800", theme.fontMono);
-      drawHaloText(ctx, wallClock, padL, h * 0.30, { color: theme.muted, font: `700 ${cf}px ${theme.fontMono}`, baseline: "middle", halo });
-      drawHaloText(ctx, `RUN ${swText}`, padL, h * 0.70, { color: swStatus === "FINISH" ? theme.good : theme.accent, font: `800 ${sf}px ${theme.fontMono}`, baseline: "middle", halo });
+      // both_stopwatch: Prioritize Stopwatch (Large bottom) + Clock (Secondary top)
+      const cf = fitFontSize(ctx, wallClock, availW, h * 0.23, 5.5, "700", theme.fontMono);
+      const sf = fitFontSize(ctx, swFull, availW, h * 0.37, 6, "800", theme.fontMono);
+      drawHaloText(ctx, wallClock, padL, h * 0.29, { color: secondaryWhite, font: `700 ${cf}px ${theme.fontMono}`, baseline: "middle", halo });
+      drawHaloText(ctx, swFull, padL, h * 0.69, { color: primaryWhite, font: `800 ${sf}px ${theme.fontMono}`, baseline: "middle", halo });
     }
     ctx.restore();
   },

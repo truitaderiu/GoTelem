@@ -4,10 +4,10 @@
 // - Real .MP4 FastStart (H.264 / HEVC ISO-BMFF) with bit-exact GoPro AAC audio copy
 // - NEVER plays the visible stage <video>
 
-import { Mp4Muxer } from "./mp4-muxer.js?v=300";
-import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=300";
-import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=300";
-import { sampleHorizonAt } from "./themes.js?v=300";
+import { Mp4Muxer } from "./mp4-muxer.js?v=310";
+import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=310";
+import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=310";
+import { sampleHorizonAt } from "./themes.js?v=310";
 
 // ---- Exact Output Dimensions Calculator (matches Python backend compute_output_dimensions) ----
 export function computeWebExportDimensions(srcW, srcH, resolution = "1080p", aspect = "original") {
@@ -467,6 +467,7 @@ export async function exportVideoInBrowser({
   muteAudio,
   trimStart,
   trimEnd,
+  segments = null,
   drawDemoFn,
   isCancelled,
   onProgress,
@@ -482,9 +483,17 @@ export async function exportVideoInBrowser({
   const hudUpdateHz = Math.min(outFps, Math.max(10, Number(overlayFps) || 15));
 
   const reqDims = computeWebExportDimensions(srcW, srcH, resolution, aspect);
-  const tStart = Math.max(0, trimStart || 0);
-  const tEnd = Math.max(tStart + 0.25, trimEnd || state.videoMeta?.duration_s || 10);
-  const clipDur = tEnd - tStart;
+  const fullDur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 10;
+  const normSegments = (Array.isArray(segments) && segments.length
+    ? segments.map((s) => ({
+        start: Math.max(0, Math.min(fullDur - 0.1, Number(s.start) || 0)),
+        end: Math.max(0.2, Math.min(fullDur, Number(s.end) || fullDur)),
+      })).filter((s) => s.end > s.start + 0.08).sort((a, b) => a.start - b.start)
+    : [{
+        start: Math.max(0, trimStart || 0),
+        end: Math.max((trimStart || 0) + 0.25, trimEnd || fullDur),
+      }]);
+  const clipDur = normSegments.reduce((acc, s) => acc + Math.max(0.1, s.end - s.start), 0);
 
   const encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec);
   if (!encChoice) {
@@ -587,137 +596,163 @@ export async function exportVideoInBrowser({
     });
 
     if (!muteAudio && tracks.audio) {
-      const aSamples = await extractAudioSegment(file, tracks.audio, tStart, tEnd).catch(() => null);
-      if (aSamples?.length) muxer.setAudioTrack(tracks.audio, aSamples);
+      const joinedAudio = [];
+      for (const seg of normSegments) {
+        const part = await extractAudioSegment(file, tracks.audio, seg.start, seg.end).catch(() => null);
+        if (part?.length) joinedAudio.push(...part);
+      }
+      if (joinedAudio.length) muxer.setAudioTrack(tracks.audio, joinedAudio);
     }
 
     const decChoice = await selectDecoderConfig(tracks.video);
 
     if (decChoice) {
       const samples = tracks.video.samples;
-      let startIdx = 0;
-      for (let i = 0; i < samples.length; i++) {
-        if (samples[i].ptsSec <= tStart + 0.001 && samples[i].isKey) startIdx = i;
-        if (samples[i].ptsSec > tStart + 0.001) break;
-      }
-      let endIdx = samples.length - 1;
-      for (let i = startIdx; i < samples.length; i++) {
-        if (samples[i].ptsSec >= tEnd) { endIdx = i; break; }
-      }
-
-      const totalOutFrames = Math.max(1, Math.round(clipDur * outFps));
+      const segPlans = normSegments.map((seg) => ({
+        start: seg.start,
+        end: seg.end,
+        frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
+      }));
+      const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
       let outFrameIdx = 0;
-      let nextTargetPts = tStart;
       const frameStepSec = 1 / outFps;
-      const decodedQueue = [];
-      let decError = null;
 
-      const decoder = new VideoDecoder({
-        output: (vFrame) => {
-          const ptsSec = vFrame.timestamp / 1_000_000;
-          if (ptsSec + frameStepSec * 0.45 < nextTargetPts || outFrameIdx >= totalOutFrames) {
-            vFrame.close();
-            return;
-          }
-          decodedQueue.push(vFrame);
-        },
-        error: (err) => { decError = err; },
-      });
-      decoder.configure(decChoice.config);
+      for (let segIdx = 0; segIdx < segPlans.length && !isCancelled() && !encoderError; segIdx++) {
+        const sp = segPlans[segIdx];
+        const tStart = sp.start;
+        const tEnd = sp.end;
+        const segTargetEndFrame = outFrameIdx + sp.frameCount;
+        let segLocalFrame = 0;
+        let nextTargetPts = tStart;
+        lastHudBucket = -1;
 
-      const drainDecoded = async () => {
-        while (decodedQueue.length && !isCancelled()) {
-          const vf = decodedQueue.shift();
-          const ptsSec = vf.timestamp / 1_000_000;
-          while (outFrameIdx < totalOutFrames && nextTargetPts <= ptsSec + frameStepSec * 0.5) {
-            await renderCompositeAndEncode(vf, vf.displayWidth || tracks.video.width, vf.displayHeight || tracks.video.height, nextTargetPts, outFrameIdx);
-            outFrameIdx++;
-            nextTargetPts = tStart + outFrameIdx * frameStepSec;
-            if (outFrameIdx % 6 === 0 || outFrameIdx === totalOutFrames) {
-              const elapsed = (performance.now() - t0) / 1000;
-              const fpsNow = outFrameIdx / Math.max(0.1, elapsed);
-              const eta = Math.max(0, (totalOutFrames - outFrameIdx) / Math.max(0.1, fpsNow));
-              onProgress({
-                pct: Math.min(98, Math.round((outFrameIdx / totalOutFrames) * 100)),
-                status: `Exportant MP4 (${outW}×${outH}) · ${hwTag}`,
-                sub: `Frame ${outFrameIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
-              });
+        let startIdx = 0;
+        for (let i = 0; i < samples.length; i++) {
+          if (samples[i].ptsSec <= tStart + 0.001 && samples[i].isKey) startIdx = i;
+          if (samples[i].ptsSec > tStart + 0.001) break;
+        }
+        let endIdx = samples.length - 1;
+        for (let i = startIdx; i < samples.length; i++) {
+          if (samples[i].ptsSec >= tEnd) { endIdx = i; break; }
+        }
+
+        const decodedQueue = [];
+        let decError = null;
+
+        const decoder = new VideoDecoder({
+          output: (vFrame) => {
+            const ptsSec = vFrame.timestamp / 1_000_000;
+            if (ptsSec + frameStepSec * 0.45 < nextTargetPts || outFrameIdx >= segTargetEndFrame) {
+              vFrame.close();
+              return;
             }
-          }
-          vf.close();
-        }
-      };
+            decodedQueue.push(vFrame);
+          },
+          error: (err) => { decError = err; },
+        });
+        decoder.configure(decChoice.config);
 
-      // Stream compressed video chunks in 8MB contiguous slices (zero RAM overhead even on >4GB clips!)
-      let i = startIdx;
-      while (i <= endIdx && !isCancelled() && !decError && outFrameIdx < totalOutFrames) {
-        let j = i;
-        const bStart = samples[i].offset;
-        let bEnd = bStart + samples[i].size;
-        while (j + 1 <= endIdx && samples[j + 1].offset - bEnd < 262144 && (samples[j + 1].offset + samples[j + 1].size - bStart) < 8_000_000) {
-          j++;
-          bEnd = Math.max(bEnd, samples[j].offset + samples[j].size);
-        }
-        const sliceBuf = new Uint8Array(await file.slice(bStart, bEnd).arrayBuffer());
-        for (let k = i; k <= j && !isCancelled() && !decError && !encoderError && outFrameIdx < totalOutFrames; k++) {
-          const s = samples[k];
-          // Keep Windows D3D11 hardware surface pool strictly unstarved: drain immediately & cap decodeQueueSize
-          while ((decoder.decodeQueueSize > 8 || decodedQueue.length >= 2) && !isCancelled() && !decError && !encoderError) {
-            if (decodedQueue.length) await drainDecoded();
-            else await new Promise((r) => setTimeout(r, 2));
+        const segTag = segPlans.length > 1 ? ` · Retall ${segIdx + 1}/${segPlans.length}` : "";
+        const drainDecoded = async () => {
+          while (decodedQueue.length && !isCancelled()) {
+            const vf = decodedQueue.shift();
+            const ptsSec = vf.timestamp / 1_000_000;
+            while (outFrameIdx < segTargetEndFrame && nextTargetPts <= ptsSec + frameStepSec * 0.5) {
+              await renderCompositeAndEncode(vf, vf.displayWidth || tracks.video.width, vf.displayHeight || tracks.video.height, nextTargetPts, outFrameIdx);
+              outFrameIdx++;
+              segLocalFrame++;
+              nextTargetPts = tStart + segLocalFrame * frameStepSec;
+              if (outFrameIdx % 6 === 0 || outFrameIdx === totalOutFrames) {
+                const elapsed = (performance.now() - t0) / 1000;
+                const fpsNow = outFrameIdx / Math.max(0.1, elapsed);
+                const eta = Math.max(0, (totalOutFrames - outFrameIdx) / Math.max(0.1, fpsNow));
+                onProgress({
+                  pct: Math.min(98, Math.round((outFrameIdx / totalOutFrames) * 100)),
+                  status: `Exportant MP4 (${outW}×${outH}) · ${hwTag}${segTag}`,
+                  sub: `Frame ${outFrameIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
+                });
+              }
+            }
+            vf.close();
           }
-          if (isCancelled() || decError || encoderError || outFrameIdx >= totalOutFrames) break;
-          const rel = s.offset - bStart;
-          decoder.decode(new EncodedVideoChunk({
-            type: s.isKey ? "key" : "delta",
-            timestamp: Math.round(s.ptsSec * 1_000_000),
-            duration: Math.round(s.durSec * 1_000_000),
-            data: sliceBuf.subarray(rel, rel + s.size),
-          }));
-          if (decodedQueue.length >= 1) await drainDecoded();
-        }
-        i = j + 1;
-      }
+        };
 
-      // CRITICAL FIX for Windows Edge/Chrome D3D11 deadlock at 98%:
-      // Drain & close VideoFrames CONCURRENTLY while decoder.flush() is running so the GPU surface pool never stalls!
-      if (!decError && !encoderError && !isCancelled()) {
-        await drainDecoded();
-        if (outFrameIdx < totalOutFrames && decoder.state === "configured") {
-          let flushing = true;
-          const flushPromise = decoder.flush()
-            .catch((err) => { if (!decError) decError = err; })
-            .finally(() => { flushing = false; });
-          while (flushing && !isCancelled() && !decError && !encoderError) {
-            if (decodedQueue.length) await drainDecoded();
-            else await new Promise((r) => setTimeout(r, 4));
+        let i = startIdx;
+        while (i <= endIdx && !isCancelled() && !decError && outFrameIdx < segTargetEndFrame) {
+          let j = i;
+          const bStart = samples[i].offset;
+          let bEnd = bStart + samples[i].size;
+          while (j + 1 <= endIdx && samples[j + 1].offset - bEnd < 262144 && (samples[j + 1].offset + samples[j + 1].size - bStart) < 8_000_000) {
+            j++;
+            bEnd = Math.max(bEnd, samples[j].offset + samples[j].size);
           }
-          await flushPromise;
+          const sliceBuf = new Uint8Array(await file.slice(bStart, bEnd).arrayBuffer());
+          for (let k = i; k <= j && !isCancelled() && !decError && !encoderError && outFrameIdx < segTargetEndFrame; k++) {
+            const s = samples[k];
+            while ((decoder.decodeQueueSize > 8 || decodedQueue.length >= 2) && !isCancelled() && !decError && !encoderError) {
+              if (decodedQueue.length) await drainDecoded();
+              else await new Promise((r) => setTimeout(r, 2));
+            }
+            if (isCancelled() || decError || encoderError || outFrameIdx >= segTargetEndFrame) break;
+            const rel = s.offset - bStart;
+            decoder.decode(new EncodedVideoChunk({
+              type: s.isKey ? "key" : "delta",
+              timestamp: Math.round(s.ptsSec * 1_000_000),
+              duration: Math.round(s.durSec * 1_000_000),
+              data: sliceBuf.subarray(rel, rel + s.size),
+            }));
+            if (decodedQueue.length >= 1) await drainDecoded();
+          }
+          i = j + 1;
         }
-        await drainDecoded();
+
+        if (!decError && !encoderError && !isCancelled()) {
+          await drainDecoded();
+          if (outFrameIdx < segTargetEndFrame && decoder.state === "configured") {
+            let flushing = true;
+            const flushPromise = decoder.flush()
+              .catch((err) => { if (!decError) decError = err; })
+              .finally(() => { flushing = false; });
+            while (flushing && !isCancelled() && !decError && !encoderError) {
+              if (decodedQueue.length) await drainDecoded();
+              else await new Promise((r) => setTimeout(r, 4));
+            }
+            await flushPromise;
+          }
+          await drainDecoded();
+        }
+        while (decodedQueue.length) decodedQueue.shift().close();
+        try { if (decoder.state !== "closed") decoder.close(); } catch {}
+        if (decError) throw decError;
       }
-      while (decodedQueue.length) decodedQueue.shift().close();
-      try { if (decoder.state !== "closed") decoder.close(); } catch {}
-      if (decError) throw decError;
     } else {
       // ---- PATH B: Detached Invisible Muted <video> (NEVER touches visible stage!) ----
       const offVideo = await createDetachedVideo(videoUrl);
-      const totalOutFrames = Math.max(1, Math.round(clipDur * outFps));
+      const segPlans = normSegments.map((seg) => ({
+        start: seg.start,
+        frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
+      }));
+      const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
+      let outIdx = 0;
       try {
-        for (let i = 0; i < totalOutFrames; i++) {
-          if (isCancelled()) break;
-          const ft = tStart + i / outFps;
-          await seekVideoTo(offVideo, ft);
-          await renderCompositeAndEncode(offVideo, offVideo.videoWidth || srcW, offVideo.videoHeight || srcH, ft, i);
-          if (i % 3 === 0 || i === totalOutFrames - 1) {
-            const elapsed = (performance.now() - t0) / 1000;
-            const fpsNow = (i + 1) / Math.max(0.1, elapsed);
-            const eta = Math.max(0, (totalOutFrames - i - 1) / Math.max(0.1, fpsNow));
-            onProgress({
-              pct: Math.min(98, Math.round(((i + 1) / totalOutFrames) * 100)),
-              status: `Exportant MP4 (${outW}×${outH}) en segon pla...`,
-              sub: `Frame ${i + 1}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
-            });
+        for (const sp of segPlans) {
+          lastHudBucket = -1;
+          for (let f = 0; f < sp.frameCount; f++) {
+            if (isCancelled()) break;
+            const ft = sp.start + f / outFps;
+            await seekVideoTo(offVideo, ft);
+            await renderCompositeAndEncode(offVideo, offVideo.videoWidth || srcW, offVideo.videoHeight || srcH, ft, outIdx);
+            outIdx++;
+            if (outIdx % 3 === 0 || outIdx === totalOutFrames) {
+              const elapsed = (performance.now() - t0) / 1000;
+              const fpsNow = outIdx / Math.max(0.1, elapsed);
+              const eta = Math.max(0, (totalOutFrames - outIdx) / Math.max(0.1, fpsNow));
+              onProgress({
+                pct: Math.min(98, Math.round((outIdx / totalOutFrames) * 100)),
+                status: `Exportant MP4 (${outW}×${outH}) en segon pla...`,
+                sub: `Frame ${outIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
+              });
+            }
           }
         }
       } finally {
@@ -727,8 +762,14 @@ export async function exportVideoInBrowser({
     }
   } else {
     // ---- PATH C: Offline Demo Mode Render (60-200 FPS!) ----
-    const demoDur = Math.min(clipDur, 15);
-    const totalOutFrames = Math.max(1, Math.round(demoDur * outFps));
+    const demoTimes = [];
+    for (const seg of normSegments) {
+      const cnt = Math.max(1, Math.round((seg.end - seg.start) * outFps));
+      for (let f = 0; f < cnt && demoTimes.length < Math.round(15 * outFps); f++) {
+        demoTimes.push(seg.start + f / outFps);
+      }
+    }
+    const totalOutFrames = Math.max(1, demoTimes.length);
     const demoSrcCanvas = document.createElement("canvas");
     const dSrcW = Math.min(1920, Math.max(960, Math.round(outW * 0.75)));
     const dSrcH = Math.round(dSrcW * (7 / 8));
@@ -737,7 +778,7 @@ export async function exportVideoInBrowser({
 
     for (let i = 0; i < totalOutFrames; i++) {
       if (isCancelled()) break;
-      const ft = tStart + i / outFps;
+      const ft = demoTimes[i];
       drawDemoFn(demoSrcCanvas, dSrcW, dSrcH, ft);
       await renderCompositeAndEncode(demoSrcCanvas, dSrcW, dSrcH, ft, i);
       if (i % 6 === 0 || i === totalOutFrames - 1) {

@@ -1,6 +1,6 @@
 // Multi-Channel Telemetry Timeline Canvas & Visual GPS Repair Diff Lab
 
-import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=300";
+import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=310";
 
 // Offscreen static waveform layer cache: avoids redrawing thousands of curve points at 60fps
 let _tlBgCanvas = null;
@@ -23,7 +23,8 @@ export function renderTimeline(canvas, state, hoverX = null) {
   const h = rect.height;
   const rulerH = 22;
 
-  const cacheKey = `${W}x${H}_${dpr}_${dur.toFixed(3)}_${telemetry?.points?.length || 0}_${telemetry?.diagnostics?.repaired_points || 0}_${state.lanes.speed ? 1 : 0}${state.lanes.alt ? 1 : 0}${state.lanes.g ? 1 : 0}_${(state.trimStart || 0).toFixed(2)}_${(state.trimEnd || dur).toFixed(2)}`;
+  const segSig = (state.segments || []).map((s) => `${s.id}:${s.start.toFixed(3)}-${s.end.toFixed(3)}`).join("|");
+  const cacheKey = `${W}x${H}_${dpr}_${dur.toFixed(3)}_${telemetry?.points?.length || 0}_${telemetry?.diagnostics?.repaired_points || 0}_${state.lanes.speed ? 1 : 0}${state.lanes.alt ? 1 : 0}${state.lanes.g ? 1 : 0}_${(state.trimStart || 0).toFixed(3)}_${(state.trimEnd || dur).toFixed(3)}_${segSig}_${state.activeSegmentId || ""}_${state.activeTrimHandle || ""}`;
   const needRebuild = !_tlBgCanvas || _tlBgCanvas.width !== W || _tlBgCanvas.height !== H || _tlBgKey !== cacheKey || _tlBgCanvas._telRef !== telemetry;
 
   if (needRebuild) {
@@ -212,21 +213,103 @@ function drawTimelineStaticLayer(ctx, w, h, state, telemetry, dur, rulerH) {
     }
   }
 
-  // 7. Trim In / Out Brackets + Dimmed Excluded Zones
-  const inX = ((state.trimStart || 0) / dur) * w;
-  const outX = ((state.trimEnd || dur) / dur) * w;
-  ctx.fillStyle = "rgba(0, 0, 0, 0.56)";
-  if (inX > 1) ctx.fillRect(0, rulerH, inX, h - rulerH);
-  if (outX < w - 1) ctx.fillRect(outX, rulerH, w - outX, h - rulerH);
+  // 7. Multi-Segment Trim Ranges + Draggable In/Out Bracket Handles + Dimmed Excluded Gaps
+  const rawSegs = Array.isArray(state.segments) && state.segments.length
+    ? state.segments
+    : [{ id: "seg_0", start: state.trimStart || 0, end: state.trimEnd || dur }];
+  const segs = [...rawSegs].sort((a, b) => a.start - b.start);
 
-  ctx.strokeStyle = "#ffcc00";
-  ctx.lineWidth = 2;
-  if (state.trimStart > 0.05) {
-    ctx.beginPath(); ctx.moveTo(inX, rulerH); ctx.lineTo(inX, h); ctx.stroke();
+  // Darken every gap OUTSIDE the kept segments
+  ctx.fillStyle = "rgba(0, 0, 0, 0.62)";
+  let curT = 0;
+  for (const s of segs) {
+    if (s.start > curT + 0.01) {
+      const gx0 = (curT / dur) * w;
+      const gx1 = (s.start / dur) * w;
+      ctx.fillRect(gx0, rulerH, Math.max(0, gx1 - gx0), h - rulerH);
+    }
+    curT = Math.max(curT, s.end);
   }
-  if (state.trimEnd < dur - 0.05) {
-    ctx.beginPath(); ctx.moveTo(outX, rulerH); ctx.lineTo(outX, h); ctx.stroke();
+  if (curT < dur - 0.01) {
+    const gx0 = (curT / dur) * w;
+    ctx.fillRect(gx0, rulerH, Math.max(0, w - gx0), h - rulerH);
   }
+
+  // Draw each kept segment bar + bracket handles
+  segs.forEach((seg, idx) => {
+    const isAct = seg.id === state.activeSegmentId || (segs.length === 1);
+    const x0 = Math.max(0, Math.min(w, (seg.start / dur) * w));
+    const x1 = Math.max(x0 + 2, Math.min(w, (seg.end / dur) * w));
+    const sw = x1 - x0;
+    const isFullSingle = segs.length === 1 && seg.start <= 0.04 && seg.end >= dur - 0.04;
+
+    // Top highlight rail
+    if (!isFullSingle || segs.length > 1) {
+      ctx.fillStyle = isAct ? "rgba(0, 210, 255, 0.10)" : "rgba(0, 230, 118, 0.06)";
+      ctx.fillRect(x0, rulerH, sw, h - rulerH);
+      ctx.fillStyle = isAct ? "#00d2ff" : "rgba(0, 230, 118, 0.72)";
+      ctx.fillRect(x0, rulerH, sw, 3);
+      ctx.fillRect(x0, h - 3, sw, 3);
+    }
+
+    // Segment badge number when multiple segments exist
+    if (segs.length > 1 && sw > 26) {
+      const lbl = `#${idx + 1}`;
+      ctx.fillStyle = isAct ? "#00d2ff" : "#00e676";
+      ctx.fillRect(x0 + 6, rulerH + 5, 22, 13);
+      ctx.fillStyle = "#04101d";
+      ctx.font = "800 9.5px 'JetBrains Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(lbl, x0 + 17, rulerH + 11.5);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+    }
+
+    // Left (In) & Right (Out) vertical cut lines + grab handles
+    const inFocused = isAct && state.activeTrimHandle === "in";
+    const outFocused = isAct && state.activeTrimHandle === "out";
+    const handleH = Math.min(34, (h - rulerH) * 0.42);
+    const handleY = rulerH + (h - rulerH - handleH) * 0.5;
+
+    if (!isFullSingle || inFocused) {
+      ctx.strokeStyle = inFocused ? "#ffffff" : (isAct ? "#ffcc00" : "rgba(255, 204, 0, 0.65)");
+      ctx.lineWidth = inFocused ? 2.5 : 2;
+      ctx.beginPath(); ctx.moveTo(x0, rulerH); ctx.lineTo(x0, h); ctx.stroke();
+      ctx.fillStyle = inFocused ? "#ffffff" : (isAct ? "#ffcc00" : "rgba(255, 204, 0, 0.78)");
+      ctx.fillRect(x0, handleY, 7, handleH);
+    }
+    if (!isFullSingle || outFocused) {
+      ctx.strokeStyle = outFocused ? "#ffffff" : (isAct ? "#ffcc00" : "rgba(255, 204, 0, 0.65)");
+      ctx.lineWidth = outFocused ? 2.5 : 2;
+      ctx.beginPath(); ctx.moveTo(x1, rulerH); ctx.lineTo(x1, h); ctx.stroke();
+      ctx.fillStyle = outFocused ? "#ffffff" : (isAct ? "#ffcc00" : "rgba(255, 204, 0, 0.78)");
+      ctx.fillRect(x1 - 7, handleY, 7, handleH);
+    }
+  });
+}
+
+export function hitTestTimelineTrim(canvas, state, clientX) {
+  const rect = canvas.getBoundingClientRect();
+  const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 1;
+  const w = Math.max(1, rect.width);
+  const x = clientX - rect.left;
+  const segs = Array.isArray(state.segments) && state.segments.length
+    ? state.segments
+    : [{ id: "seg_0", start: state.trimStart || 0, end: state.trimEnd || dur }];
+
+  // Prioritize active segment handles first (11px hit radius)
+  const ordered = [...segs].sort((a, b) => (b.id === state.activeSegmentId ? 1 : 0) - (a.id === state.activeSegmentId ? 1 : 0));
+  for (const s of ordered) {
+    const x0 = (s.start / dur) * w;
+    const x1 = (s.end / dur) * w;
+    if (Math.abs(x - x0) <= 11) return { hit: "in", segId: s.id };
+    if (Math.abs(x - x1) <= 11) return { hit: "out", segId: s.id };
+  }
+  const t = Math.max(0, Math.min(dur, (x / w) * dur));
+  const inside = segs.find((s) => t >= s.start && t <= s.end);
+  if (inside) return { hit: "segment", segId: inside.id, t };
+  return { hit: "scrub", segId: null, t };
 }
 
 export function formatHoverTooltip(telemetry, tSec, unitSystem) {

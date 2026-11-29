@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=300" />
+  <link rel="stylesheet" href="./styles.css?v=310" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.0</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1</button>
         </div>
 
         <div class="video-switcher-group">
@@ -91,7 +91,7 @@
     <aside class="left-dock">
       <div class="dock-tabs">
         <button class="dock-tab active" data-tab="widgets" data-i18n="tabWidgets">Widgets</button>
-        <button class="dock-tab" data-tab="lens">Lent 8:7</button>
+        <button class="dock-tab" data-tab="lens">Lents</button>
         <button class="dock-tab" data-tab="presets" data-i18n="tabPresets">Plantilles</button>
         <button class="dock-tab" data-tab="moments" data-i18n="tabMoments">Moments</button>
       </div>
@@ -144,9 +144,13 @@
           <div class="timecode" id="timecodeDisplay">00:00.00 / 00:00</div>
           <div class="divider-v"></div>
 
-          <button id="btnTrimIn" class="btn btn-sm" title="Marcar inici de retall (I)">[ In</button>
-          <button id="btnTrimOut" class="btn btn-sm" title="Marcar final de retall (O)">Out ]</button>
-          <button id="btnTrimReset" class="btn btn-sm" title="Restablir retall">↺</button>
+          <button id="btnTrimIn" class="btn btn-sm" title="Marcar inici del retall actiu (I) · Clica per ajustar amb Alt+←/→">[ In</button>
+          <button id="btnTrimNudgeBack" class="btn btn-icon btn-sm" title="Moure capçal In/Out actiu -1 frame (Alt+←)">-1f</button>
+          <button id="btnTrimNudgeFwd" class="btn btn-icon btn-sm" title="Moure capçal In/Out actiu +1 frame (Alt+→)">+1f</button>
+          <button id="btnTrimOut" class="btn btn-sm" title="Marcar final del retall actiu (O) · Clica per ajustar amb Alt+←/→">Out ]</button>
+          <button id="btnSplitSegment" class="btn btn-sm" title="Dividir retall pel cursor actual (S)">✂️</button>
+          <button id="btnAddSegment" class="btn btn-sm" title="Afegir un nou retall per unir al clip final (N)">+ Retall</button>
+          <button id="btnTrimReset" class="btn btn-sm" title="Restablir tots els retalls (R)">↺</button>
 
           <div class="divider-v"></div>
 
@@ -173,10 +177,14 @@
           <label class="legend-chip"><input type="checkbox" id="chkLaneSpeed" checked /><span class="legend-swatch" style="background:#00d2ff"></span>Velocitat</label>
           <label class="legend-chip"><input type="checkbox" id="chkLaneAlt" checked /><span class="legend-swatch" style="background:#00e676"></span>Altitud</label>
           <label class="legend-chip"><input type="checkbox" id="chkLaneG" checked /><span class="legend-swatch" style="background:#ff4d6d"></span>Força G</label>
-          <span class="legend-chip" style="cursor:default;"><span class="legend-swatch" style="background:linear-gradient(90deg,#00e676,#ffb300,#ff3b5c)"></span>Salut GPS (DOP)</span>
+          <span class="legend-chip" style="cursor:default;"><span class="legend-swatch" style="background:linear-gradient(90deg,#00e676,#ffb300,#ff3b5c)"></span>GPS</span>
+          <div class="segment-pills-bar" id="segmentPillsBar"></div>
         </div>
-        <div style="color:var(--text-muted);font-size:11px;" data-i18n="shortcutsHint">
-          Espai: Play · I/O: Retall · ←/→: Frame · G: Imant · H: Net · Ctrl+Z: Desfer
+        <div class="shortcuts-bar">
+          <span style="color:var(--text-muted);font-size:10.5px;" data-i18n="shortcutsHint">
+            Espai/K: Play · J/L: ±2s/Vel · ←/→: Frame · Shift+←/→: ±1s · I/O: Retall · Alt+←/→: Capçal ±1f · S: Dividir · N: Nou retall · F: Pantalla compl. · [/]: Clip · G: Imant · H: Net · 1-4: Pestanyes · ?
+          </span>
+          <button type="button" id="btnShortcutsHelp" class="btn-reset-mini" title="Veure totes les dreceres de teclat (?)">⌨️ ?</button>
         </div>
       </div>
       <div class="timeline-canvas-wrap" id="timelineWrap">
@@ -432,6 +440,59 @@
     </div>
   </div>
 
+  <!-- MODAL: KEYBOARD SHORTCUTS REFERENCE -->
+  <div class="modal-backdrop" id="shortcutsModal">
+    <div class="modal-card" style="max-width:560px;">
+      <div class="modal-head">
+        <span>⌨️ Dreceres de Teclat — GoTelem Studio</span>
+        <button class="btn btn-sm btn-icon" data-close-modal="shortcutsModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcuts-grid">
+          <div class="prop-group">
+            <div style="font-weight:800;color:var(--accent);margin-bottom:6px;">▶ Reproducció i Navegació</div>
+            <div class="sc-row"><kbd>Espai</kbd><span>Play / Pausa</span></div>
+            <div class="sc-row"><kbd>K</kbd><span>Pausar</span></div>
+            <div class="sc-row"><kbd>J</kbd> / <kbd>L</kbd><span>Enrere 2s / Velocitat +0.5×</span></div>
+            <div class="sc-row"><kbd>←</kbd> / <kbd>→</kbd><span>Frame anterior / següent</span></div>
+            <div class="sc-row"><kbd>Shift + ←/→</kbd><span>Saltar ±1 segon</span></div>
+            <div class="sc-row"><kbd>Home</kbd> / <kbd>End</kbd><span>Inici / Final del retall actiu</span></div>
+            <div class="sc-row"><kbd>F</kbd><span>Pantalla completa (Esc per sortir)</span></div>
+            <div class="sc-row"><kbd>[</kbd> / <kbd>]</kbd><span>Vídeo anterior / següent</span></div>
+          </div>
+          <div class="prop-group">
+            <div style="font-weight:800;color:var(--accent);margin-bottom:6px;">✂️ Retalls Multi-Clip</div>
+            <div class="sc-row"><kbd>I</kbd> / <kbd>O</kbd><span>Marcar inici (In) / final (Out)</span></div>
+            <div class="sc-row"><kbd>Alt + ←/→</kbd><span>Moure capçal In/Out ±1 frame</span></div>
+            <div class="sc-row"><kbd>Shift + Alt + ←/→</kbd><span>Moure capçal In/Out ±10 frames</span></div>
+            <div class="sc-row"><kbd>S</kbd><span>Dividir retall pel cursor actual</span></div>
+            <div class="sc-row"><kbd>N</kbd><span>Afegir nou retall (unir al clip final)</span></div>
+            <div class="sc-row"><kbd>R</kbd><span>Restablir retalls a tot el vídeo</span></div>
+          </div>
+          <div class="prop-group">
+            <div style="font-weight:800;color:var(--accent);margin-bottom:6px;">🎛️ Widgets i Escenari</div>
+            <div class="sc-row"><kbd>G</kbd><span>Activar/desactivar imant</span></div>
+            <div class="sc-row"><kbd>Alt + Arrossegar</kbd><span>Moure widget lliure (sense imant)</span></div>
+            <div class="sc-row"><kbd>H</kbd><span>Vista neta (amagar marcs)</span></div>
+            <div class="sc-row"><kbd>Ctrl + D</kbd><span>Duplicar widget seleccionat</span></div>
+            <div class="sc-row"><kbd>Supr</kbd> / <kbd>⌫</kbd><span>Eliminar widget seleccionat</span></div>
+            <div class="sc-row"><kbd>Ctrl + Z</kbd> / <kbd>Y</kbd><span>Desfer / Refer</span></div>
+          </div>
+          <div class="prop-group">
+            <div style="font-weight:800;color:var(--accent);margin-bottom:6px;">📂 Panells i Accions</div>
+            <div class="sc-row"><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>4</kbd><span>Widgets / Lents / Plantilles / Moments</span></div>
+            <div class="sc-row"><kbd>E</kbd><span>Obrir modal d'Exportació</span></div>
+            <div class="sc-row"><kbd>Esc</kbd><span>Deseleccionar widget / Tancar modal</span></div>
+            <div class="sc-row"><kbd>?</kbd><span>Obrir aquesta guia de dreceres</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" data-close-modal="shortcutsModal">Entesos</button>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: VERSION HISTORY & QUICK GUIDE (Aritmètic style) -->
   <div class="modal-backdrop" id="versionModal">
     <div class="modal-card">
@@ -441,7 +502,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.0 — Pantalla Completa, Multi-Vídeo, Gestor de Plantilles Pro i Google Drive Sync</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1 — Eina de Retalls Multi-Clip (Frame a Frame), Seek sense Barres Negres i Crono Blanc</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>✂️ Overhaul de Retalls Multi-Clip:</b> arrossega els capçals <code>In/Out</code> directament a la línia de temps, ajusta'ls <b>frame a frame</b> (<code>-1f/+1f</code> o <code>Alt+←/→</code>), divideix clips (<code>S</code>) i uneix diversos retalls (<code>N</code>) en un únic vídeo final (tant en Mode Web com en FFmpeg GPU!).</li>
+            <li><b>Zero barres negres en moure el cursor:</b> la lent WebGL2 manté el fotograma processat durant el seek i re-renderitza automàticament en completar cada <code>seeked</code>.</li>
+            <li><b>Cronòmetre i Rellotge millorats:</b> prioritza Rellotge o Cronòmetre, text sempre en blanc net independentment de l'accent i etiqueta personalitzable (en lloc de «RUN» fix).</li>
+            <li><b>Widgets fins al 100% de la vora i alçada mínima reduïda</b>, guies de retall només actives en format Original 8:7, pestanya <b>Lents</b> i moltes més dreceres de teclat (<code>?</code>).</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v3.0 — Pantalla Completa, Multi-Vídeo, Gestor de Plantilles Pro i Google Drive Sync</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>⛶ Previsualització Fullscreen (<code>F</code>):</b> mira el vídeo amb Lent 8:7 i HUD en temps real a pantalla completa, amb barra de reproducció + línia de temps flotant que s'amaga sola en reproduir.</li>
             <li><b>🎞️ Sessió Multi-Vídeo instantània:</b> selecciona o arrossega diversos clips MP4/MOV alhora i canvia entre ells amb el desplegable o <code>[</code> / <code>]</code> sense perdre el retall ni tornar a analitzar el GPS.</li>
@@ -518,6 +588,6 @@
 
   <div class="toast" id="toastEl"></div>
 
-  <script type="module" src="./js/app.js?v=300"></script>
+  <script type="module" src="./js/app.js?v=310"></script>
 </body>
 </html>

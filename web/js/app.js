@@ -1,14 +1,14 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
-import { t } from "./i18n.js?v=300";
-import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=300";
-import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=300";
-import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js?v=300";
-import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=300";
-import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=300";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=300";
-import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=300";
-import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=300";
+import { t } from "./i18n.js?v=310";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=310";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=310";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=310";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=310";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=310";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=310";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=310";
+import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=310";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -95,6 +95,9 @@ const state = {
   currentTime: 0,
   trimStart: 0,
   trimEnd: 0,
+  segments: [],
+  activeSegmentId: null,
+  activeTrimHandle: "in", // "in" | "out" for frame-by-frame nudging
 
   history: [],
   historyIdx: -1,
@@ -663,15 +666,19 @@ function drawCurrentHud() {
     const srcW = isDemo ? demoBgCanvas.width : (videoEl.videoWidth || state.videoMeta?.width || 3840);
     const srcH = isDemo ? demoBgCanvas.height : (videoEl.videoHeight || state.videoMeta?.height || 3360);
     const hz = sampleHorizonAt(state.telemetry, state.currentTime + (state.global.timeSyncMs || 0) / 1000);
-    const ok = lensRenderer.render(srcEl, Math.round(lw * dpr), Math.round(lh * dpr), srcW, srcH, state.lens, hz.roll, false, hz.zoomRoll);
-    if (ok) {
+    const frameReady = isDemo || (videoEl.readyState >= 2 && videoEl.videoWidth > 0);
+    if (frameReady) {
+      const ok = lensRenderer.render(srcEl, Math.round(lw * dpr), Math.round(lh * dpr), srcW, srcH, state.lens, hz.roll, false, hz.zoomRoll);
+      if (ok) {
+        lensCanvas.style.display = "block";
+        videoEl.style.opacity = "0";
+        if (isDemo) demoBgCanvas.style.opacity = "0";
+      }
+    } else {
+      // Mid-seek: keep the last warped WebGL2 frame visible so raw pillarboxed 8:7 video NEVER flashes black bars!
       lensCanvas.style.display = "block";
       videoEl.style.opacity = "0";
       if (isDemo) demoBgCanvas.style.opacity = "0";
-    } else {
-      lensCanvas.style.display = "none";
-      videoEl.style.opacity = "1";
-      if (isDemo) demoBgCanvas.style.opacity = "1";
     }
   } else {
     lensCanvas.style.display = "none";
@@ -692,17 +699,33 @@ function getAspectCropRect(aspect) {
   const ratios = { "16:9": 16 / 9, "9:16": 9 / 16, "4:3": 4 / 3, "1:1": 1.0 };
   const target = ratios[aspect];
   if (!target) return { x: 0, y: 0, w: 1, h: 1 };
-  const srcAr = state.videoMeta.width / state.videoMeta.height;
+  const srcAr = state.videoMeta.width / Math.max(1, state.videoMeta.height);
   if (srcAr > target + 0.005) { const w = target / srcAr; return { x: (1 - w) / 2, y: 0, w, h: 1 }; }
   if (srcAr < target - 0.005) { const h = srcAr / target; return { x: 0, y: (1 - h) / 2, w: 1, h }; }
   return { x: 0, y: 0, w: 1, h: 1 };
 }
 
+function syncSafeAreaControlAvailability() {
+  const sel = $("safeAreaSelect");
+  if (!sel) return;
+  const isOriginal = !state.lens?.aspect || state.lens.aspect === "original";
+  sel.disabled = !isOriginal;
+  if (!isOriginal) {
+    state.safeArea = "off";
+    sel.value = "off";
+    sel.title = "Les guies de retall només tenen sentit en format Original (8:7)";
+  } else {
+    sel.title = "Guies de retall i zona segura (format Original 8:7)";
+  }
+}
+
 function renderSafeAreaGuides() {
+  syncSafeAreaControlAvailability();
   const layer = $("safeMaskLayer");
   layer.innerHTML = "";
-  if (state.safeArea === "off") return;
+  if (state.safeArea === "off" || (state.lens?.aspect && state.lens.aspect !== "original")) return;
   const r = getAspectCropRect(state.safeArea);
+  if (r.w >= 0.996 && r.h >= 0.996 && state.safeArea !== "9:16") return;
   const box = document.createElement("div");
   box.className = "safe-mask-crop";
   box.style.left = `${r.x * 100}%`;
@@ -725,8 +748,8 @@ function computeSnap(movingId, rect) {
   if (!state.snapEnabled) return { rect, lines: [] };
   const thresh = 0.012;
   const lines = [];
-  const xTargets = [0.02, 0.5, 0.98, 1 / 3, 2 / 3];
-  const yTargets = [0.03, 0.5, 0.97, 1 / 3, 2 / 3];
+  const xTargets = [0.0, 0.015, 0.5, 0.985, 1.0, 1 / 3, 2 / 3];
+  const yTargets = [0.0, 0.015, 0.5, 0.985, 1.0, 1 / 3, 2 / 3];
 
   if (state.safeArea !== "off") {
     const c = getAspectCropRect(state.safeArea);
@@ -822,18 +845,20 @@ function renderWidgetHandles() {
 
         let next = { ...orig };
         if (!handle) {
-          next.x = Math.max(-0.05, Math.min(0.98 - orig.w, orig.x + dx));
-          next.y = Math.max(-0.05, Math.min(0.98 - orig.h, orig.y + dy));
+          next.x = Math.max(0, Math.min(1 - orig.w, orig.x + dx));
+          next.y = Math.max(0, Math.min(1 - orig.h, orig.y + dy));
           if (!ev.altKey) {
             const snapped = computeSnap(w.id, next);
             next = snapped.rect;
+            next.x = Math.max(0, Math.min(1 - orig.w, next.x));
+            next.y = Math.max(0, Math.min(1 - orig.h, next.y));
             showSnapLines(snapped.lines);
           } else showSnapLines([]);
         } else {
-          if (handle.includes("e")) next.w = Math.max(0.06, Math.min(1 - orig.x, orig.w + dx));
-          if (handle.includes("s")) next.h = Math.max(0.035, Math.min(1 - orig.y, orig.h + dy));
-          if (handle.includes("w")) { const nw = Math.max(0.06, orig.w - dx); next.x = orig.x + (orig.w - nw); next.w = nw; }
-          if (handle.includes("n")) { const nh = Math.max(0.035, orig.h - dy); next.y = orig.y + (orig.h - nh); next.h = nh; }
+          if (handle.includes("e")) next.w = Math.max(0.03, Math.min(1 - orig.x, orig.w + dx));
+          if (handle.includes("s")) next.h = Math.max(0.018, Math.min(1 - orig.y, orig.h + dy));
+          if (handle.includes("w")) { const nw = Math.max(0.03, Math.min(orig.x + orig.w, orig.w - dx)); next.x = orig.x + (orig.w - nw); next.w = nw; }
+          if (handle.includes("n")) { const nh = Math.max(0.018, Math.min(orig.y + orig.h, orig.h - dy)); next.y = orig.y + (orig.h - nh); next.h = nh; }
         }
 
         w.x = next.x; w.y = next.y; w.w = next.w; w.h = next.h;
@@ -1670,19 +1695,24 @@ function renderInspector() {
         </div>`;
       break;
 
-    case "time_stopwatch":
+    case "time_stopwatch": {
+      const swMode = p.mode === "both" ? "both_stopwatch" : (p.mode || "both_stopwatch");
       basicHtml = `
         <div style="font-size:10.5px;color:var(--accent);background:var(--accent-dim);padding:5px 7px;border-radius:5px;margin-bottom:7px;">
-          🛰️ El rellotge utilitza l'hora exacta UTC del GPS9 en temps real (+ zona horària).
+          🛰️ Rellotge UTC del GPS9 en temps real · Text sempre en blanc net.
         </div>
-        <div class="prop-row"><label class="prop-label">Mode</label>
+        <div class="prop-row"><label class="prop-label">Mode / Prioritat</label>
           <select id="wpSwMode">
-            <option value="both" ${(p.mode || "both") === "both" ? "selected" : ""}>Rellotge GPS + Cronòmetre</option>
-            <option value="stopwatch" ${p.mode === "stopwatch" ? "selected" : ""}>Només Cronòmetre</option>
-            <option value="clock" ${p.mode === "clock" ? "selected" : ""}>Només Rellotge GPS</option>
+            <option value="both_stopwatch" ${swMode === "both_stopwatch" ? "selected" : ""}>Prioritzar Cronòmetre (Crono gran + Rellotge)</option>
+            <option value="both_clock" ${swMode === "both_clock" ? "selected" : ""}>Prioritzar Rellotge (Rellotge gran + Crono)</option>
+            <option value="stopwatch" ${swMode === "stopwatch" ? "selected" : ""}>Només Cronòmetre</option>
+            <option value="clock" ${swMode === "clock" ? "selected" : ""}>Només Rellotge GPS</option>
           </select>
         </div>
-        ${renderBoolRow("wpUseTrim", "Cronòmetre sincronitzat amb Retall (In/Out)", p.useTrim !== false)}
+        <div class="prop-row"><label class="prop-label">Etiqueta del crono (buit = sense text)</label>
+          <input type="text" id="wpSwRunLabel" placeholder="Ex: RUN, BAIXADA, LAP o buit" value="${esc(p.runLabel === undefined ? "RUN" : p.runLabel)}" />
+        </div>
+        ${renderBoolRow("wpUseTrim", "Cronòmetre sincronitzat amb Retall(s) In/Out", p.useTrim !== false)}
         ${p.useTrim === false ? `
           <div class="prop-grid-2">
             <div class="prop-row">
@@ -1705,6 +1735,7 @@ function renderInspector() {
         ${renderBoolRow("wpSwDate", "Mostrar data (AAAA-MM-DD)", p.showDate !== false)}
         ${renderBoolRow("wpSwMs", "Mostrar centèsimes (.00)", p.showMs !== false)}`;
       break;
+    }
 
     case "lower_third":
       basicHtml = `
@@ -1773,8 +1804,8 @@ function renderInspector() {
       <div class="prop-grid-2">
         <div class="prop-row"><label class="prop-label">X (%)</label><input type="number" id="wpX" step="0.5" value="${(w.x * 100).toFixed(1)}" /></div>
         <div class="prop-row"><label class="prop-label">Y (%)</label><input type="number" id="wpY" step="0.5" value="${(w.y * 100).toFixed(1)}" /></div>
-        <div class="prop-row"><label class="prop-label">Ample (%)</label><input type="number" id="wpW" step="0.5" min="5" max="100" value="${(w.w * 100).toFixed(1)}" /></div>
-        <div class="prop-row"><label class="prop-label">Alt (%)</label><input type="number" id="wpH" step="0.5" min="3" max="100" value="${(w.h * 100).toFixed(1)}" /></div>
+        <div class="prop-row"><label class="prop-label">Ample (%)</label><input type="number" id="wpW" step="0.5" min="2" max="100" value="${(w.w * 100).toFixed(1)}" /></div>
+        <div class="prop-row"><label class="prop-label">Alt (%)</label><input type="number" id="wpH" step="0.5" min="1.5" max="100" value="${(w.h * 100).toFixed(1)}" /></div>
       </div>
     </div>
 
@@ -1944,6 +1975,7 @@ function renderInspector() {
   bindProp("wpCmGps", "showGps");
   bindProp("wpCmScene", "showScene");
   bindProp("wpSwMode", "mode");
+  bindProp("wpSwRunLabel", "runLabel");
   bindProp("wpUseTrim", "useTrim", Boolean, true);
   bindProp("wpSwStart", "startSec", Number);
   bindProp("wpSwStop", "stopSec", Number);
@@ -2161,6 +2193,9 @@ async function loadVideo(filepath) {
   state.proxyStatus = probe.proxy || { status: "none", progress: 0 };
   state.trimStart = 0;
   state.trimEnd = probe.duration_s || telem?.duration_s || 0;
+  state.segments = [{ id: "seg_1", start: 0, end: state.trimEnd || 1 }];
+  state.activeSegmentId = "seg_1";
+  state.activeTrimHandle = "in";
   state.currentTime = 0;
 
   if (state.proxyStatus.status === "ready") {
@@ -2189,6 +2224,8 @@ function saveActiveBrowserClipState() {
   clip.currentTime = state.currentTime || 0;
   clip.trimStart = state.trimStart || 0;
   clip.trimEnd = state.trimEnd || clip.videoMeta?.duration_s || 0;
+  clip.segments = JSON.parse(JSON.stringify(state.segments || []));
+  clip.activeSegmentId = state.activeSegmentId;
   clip.pistesRaw = state.pistesRaw;
   clip.telemetry = state.telemetry;
   clip.filterSig = getFilterSignature();
@@ -2340,6 +2377,11 @@ async function activateBrowserClip(clipId) {
     state.videoMeta = clip.videoMeta;
     state.trimStart = clip.trimStart;
     state.trimEnd = clip.trimEnd || clip.videoMeta.duration_s;
+    state.segments = (Array.isArray(clip.segments) && clip.segments.length)
+      ? JSON.parse(JSON.stringify(clip.segments))
+      : [{ id: "seg_1", start: state.trimStart || 0, end: state.trimEnd || clip.videoMeta.duration_s }];
+    state.activeSegmentId = clip.activeSegmentId || state.segments[0].id;
+    state.activeTrimHandle = "in";
     state.currentTime = clip.currentTime || 0;
     if (state.currentTime > 0 && videoEl.readyState >= 1) {
       videoEl.currentTime = state.currentTime;
@@ -2380,6 +2422,9 @@ function loadDemoSession() {
   state.videoMeta = { filename: "Demo Pirineus (Hero 11)", width: 1440, height: 1260, duration_s: 60, fps: 30, video_codec: "DEMO 8:7" };
   state.trimStart = 0;
   state.trimEnd = 60;
+  state.segments = [{ id: "seg_1", start: 0, end: 60 }];
+  state.activeSegmentId = "seg_1";
+  state.activeTrimHandle = "in";
   state.currentTime = 24.5;
   refreshBrowserDropdown();
   finishVideoSetup(telem);
@@ -2404,12 +2449,231 @@ function finishVideoSetup(telem, restoredPistesRaw = null) {
   layoutStage();
   renderLeftDock();
   renderInspector();
+  renderSegmentPills();
   updateTimecode();
   if (telem?.diagnostics?.status === "corrupted_repaired") {
     showToast(`⚠️ GPS corrupte reparat (${telem.diagnostics.repaired_points} punts)! Obre GPS Lab.`);
   } else if (telem?.gps_source) {
     showToast(`✅ ${telem.camera_model} · ${telem.gps_source} (${telem.points.length} punts)`);
   }
+}
+
+// ---- Multi-Segment Trim & Frame-Accurate Cuts Engine (v3.1) ----
+let _segUid = 2;
+
+function getClipDuration() {
+  return Math.max(0.2, state.videoMeta?.duration_s || state.telemetry?.duration_s || 60);
+}
+
+function getClipFrameStep() {
+  return 1 / Math.max(15, Math.min(120, Number(state.videoMeta?.fps) || 30));
+}
+
+function ensureValidSegments() {
+  const dur = getClipDuration();
+  if (!Array.isArray(state.segments) || !state.segments.length) {
+    state.segments = [{ id: "seg_1", start: state.trimStart || 0, end: state.trimEnd || dur }];
+  }
+  state.segments = state.segments
+    .map((s) => {
+      const start = Math.max(0, Math.min(dur - 0.1, Number(s.start) || 0));
+      const end = Math.max(start + 0.1, Math.min(dur, Number(s.end) || dur));
+      return { id: s.id || `seg_${_segUid++}`, start, end };
+    })
+    .sort((a, b) => a.start - b.start);
+  if (!state.segments.some((s) => s.id === state.activeSegmentId)) {
+    state.activeSegmentId = state.segments[0].id;
+  }
+  syncTrimFromActiveSegment();
+  return state.segments;
+}
+
+function getActiveSegment() {
+  const segs = ensureValidSegments();
+  return segs.find((s) => s.id === state.activeSegmentId) || segs[0];
+}
+
+function syncTrimFromActiveSegment() {
+  const segs = state.segments || [];
+  const act = segs.find((s) => s.id === state.activeSegmentId) || segs[0];
+  if (act) {
+    state.trimStart = act.start;
+    state.trimEnd = act.end;
+  }
+  const btnIn = $("btnTrimIn");
+  const btnOut = $("btnTrimOut");
+  if (btnIn) btnIn.classList.toggle("active", state.activeTrimHandle === "in");
+  if (btnOut) btnOut.classList.toggle("active", state.activeTrimHandle === "out");
+}
+
+function getJoinedExportSegments() {
+  const dur = getClipDuration();
+  return ensureValidSegments().map((s) => ({
+    start: Math.max(0, Math.min(dur - 0.1, s.start)),
+    end: Math.max(0.15, Math.min(dur, s.end)),
+  }));
+}
+
+function renderSegmentPills() {
+  const bar = $("segmentPillsBar");
+  if (!bar) return;
+  const dur = getClipDuration();
+  const segs = ensureValidSegments();
+  const isFullSingle = segs.length === 1 && segs[0].start <= 0.04 && segs[0].end >= dur - 0.04;
+  if (isFullSingle) {
+    bar.innerHTML = "";
+    return;
+  }
+  const totalDur = segs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
+  bar.innerHTML = segs.map((s, idx) => `
+    <span class="seg-pill${s.id === state.activeSegmentId ? " active" : ""}" data-seg="${s.id}" title="Clica per seleccionar i saltar al retall #${idx + 1}">
+      <span>#${idx + 1} ${formatTimeMMSS(s.start)}–${formatTimeMMSS(s.end)}</span>
+      ${segs.length > 1 ? `<button type="button" class="seg-pill-del" data-del-seg="${s.id}" title="Eliminar aquest retall">✕</button>` : ""}
+    </span>
+  `).join("") + `<span class="seg-total-badge" title="Durada total del clip final unit">Σ ${formatTimeMMSS(totalDur, false)}</span>`;
+
+  bar.querySelectorAll("[data-seg]").forEach((el) => {
+    el.onclick = (ev) => {
+      if (ev.target.closest("[data-del-seg]")) return;
+      state.activeSegmentId = el.dataset.seg;
+      syncTrimFromActiveSegment();
+      const act = getActiveSegment();
+      seekTo(act.start);
+      renderSegmentPills();
+    };
+  });
+  bar.querySelectorAll("[data-del-seg]").forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      deleteSegment(btn.dataset.delSeg);
+    };
+  });
+}
+
+function setSegmentBoundary(edge, tSec, silent = false) {
+  const dur = getClipDuration();
+  const seg = getActiveSegment();
+  const minLen = Math.max(0.15, getClipFrameStep() * 3);
+  state.activeTrimHandle = edge;
+  if (edge === "in") {
+    seg.start = Math.max(0, Math.min(seg.end - minLen, tSec));
+  } else {
+    seg.end = Math.min(dur, Math.max(seg.start + minLen, tSec));
+  }
+  ensureValidSegments();
+  renderSegmentPills();
+  renderTimeline(timelineCanvas, state);
+  drawCurrentHud();
+  if (!silent) showToast(`${edge === "in" ? "Inici [In]" : "Final [Out]"}: ${formatTimeMMSS(edge === "in" ? seg.start : seg.end, true)}`);
+}
+
+function nudgeActiveTrimHandle(frameDelta) {
+  const seg = getActiveSegment();
+  const edge = state.activeTrimHandle === "out" ? "out" : "in";
+  const step = getClipFrameStep() * frameDelta;
+  const targetT = (edge === "in" ? seg.start : seg.end) + step;
+  setSegmentBoundary(edge, targetT, true);
+  const updated = getActiveSegment();
+  seekTo(edge === "in" ? updated.start : updated.end);
+}
+
+function splitSegmentAtPlayhead() {
+  const segs = ensureValidSegments();
+  const t = state.currentTime || 0;
+  const target = segs.find((s) => t > s.start + 0.25 && t < s.end - 0.25);
+  if (!target) {
+    showToast("Situa el cursor dins d'un retall per dividir-lo (S)");
+    return;
+  }
+  const rightId = `seg_${_segUid++}`;
+  const origEnd = target.end;
+  target.end = t;
+  state.segments.push({ id: rightId, start: t, end: origEnd });
+  state.activeSegmentId = rightId;
+  state.activeTrimHandle = "in";
+  ensureValidSegments();
+  renderSegmentPills();
+  renderTimeline(timelineCanvas, state);
+  drawCurrentHud();
+  showToast(`✂️ Retall dividit a ${formatTimeMMSS(t, true)} (${state.segments.length} retalls)`);
+}
+
+function addNewSegmentAtPlayhead() {
+  const dur = getClipDuration();
+  const segs = ensureValidSegments();
+  const cur = state.currentTime || 0;
+  // Find a clean non-overlapping start point (prefer playhead if outside existing segments, else after last segment)
+  let start = cur;
+  const inside = segs.find((s) => cur >= s.start - 0.05 && cur <= s.end + 0.05);
+  if (inside) {
+    const afterLast = segs[segs.length - 1].end;
+    if (afterLast < dur - 0.6) start = Math.min(dur - 0.5, afterLast + 0.2);
+    else {
+      // Find largest gap between segments
+      let bestGap = { start: 0, len: segs[0].start };
+      for (let i = 1; i < segs.length; i++) {
+        const gLen = segs[i].start - segs[i - 1].end;
+        if (gLen > bestGap.len) bestGap = { start: segs[i - 1].end, len: gLen };
+      }
+      if (bestGap.len >= 0.4) start = bestGap.start + 0.1;
+      else {
+        showToast("Mou el final d'un retall primer per deixar espai, o usa ✂️ Dividir (S)");
+        return;
+      }
+    }
+  }
+  const nextSeg = segs.find((s) => s.start > start);
+  const maxEnd = nextSeg ? Math.max(start + 0.3, nextSeg.start - 0.05) : dur;
+  const end = Math.min(maxEnd, start + Math.min(10, Math.max(1.5, (maxEnd - start) * 0.6)));
+  const newId = `seg_${_segUid++}`;
+  state.segments.push({ id: newId, start, end });
+  state.activeSegmentId = newId;
+  state.activeTrimHandle = "in";
+  ensureValidSegments();
+  seekTo(start);
+  renderSegmentPills();
+  renderTimeline(timelineCanvas, state);
+  showToast(`+ Retall #${state.segments.length} afegit (${formatTimeMMSS(start)}–${formatTimeMMSS(end)})`);
+}
+
+function deleteSegment(id) {
+  if ((state.segments || []).length <= 1) {
+    resetSegmentsToFull();
+    return;
+  }
+  state.segments = state.segments.filter((s) => s.id !== id);
+  ensureValidSegments();
+  renderSegmentPills();
+  renderTimeline(timelineCanvas, state);
+  drawCurrentHud();
+  showToast(`Retall eliminat (${state.segments.length} restants)`);
+}
+
+function resetSegmentsToFull() {
+  const dur = getClipDuration();
+  state.segments = [{ id: "seg_1", start: 0, end: dur }];
+  state.activeSegmentId = "seg_1";
+  state.activeTrimHandle = "in";
+  ensureValidSegments();
+  renderSegmentPills();
+  renderTimeline(timelineCanvas, state);
+  drawCurrentHud();
+  showToast("Retalls restablerts a tot el clip");
+}
+
+function advancePlaybackAcrossSegments(curT) {
+  const segs = ensureValidSegments();
+  if (segs.length === 1) {
+    const s = segs[0];
+    if (s.end > s.start + 0.2 && curT >= s.end) return s.start;
+    return null;
+  }
+  // Find current segment or jump across excluded gap to the next segment!
+  for (let i = 0; i < segs.length; i++) {
+    if (curT < segs[i].start - 0.03) return segs[i].start;
+    if (curT < segs[i].end - 0.02) return null; // inside kept segment i
+  }
+  return segs[0].start; // past last segment -> loop back to start of cut 1
 }
 
 // ---- Playback & Sync ----
@@ -2429,9 +2693,9 @@ function togglePlayPause() {
         if (!state.demoPlaying) return;
         const dt = ((now - lastTs) / 1000) * Number($("playbackRate").value || 1);
         lastTs = now;
-        const end = state.trimEnd || state.videoMeta.duration_s || 60;
         state.currentTime += dt;
-        if (state.currentTime >= end) state.currentTime = state.trimStart || 0;
+        const jumpT = advancePlaybackAcrossSegments(state.currentTime);
+        if (jumpT !== null) state.currentTime = jumpT;
         updateTimecode();
         drawCurrentHud();
         renderTimeline(timelineCanvas, state);
@@ -2440,10 +2704,19 @@ function togglePlayPause() {
       state.demoTimer = requestAnimationFrame(step);
     }
     updateTimecode();
+    scheduleFsBarAutoHide();
     return;
   }
-  if (videoEl.paused) videoEl.play().catch(() => {});
-  else videoEl.pause();
+  if (videoEl.paused) {
+    const jumpT = advancePlaybackAcrossSegments(state.currentTime);
+    if (jumpT !== null) {
+      videoEl.currentTime = jumpT;
+      state.currentTime = jumpT;
+    }
+    videoEl.play().catch(() => {});
+  } else {
+    videoEl.pause();
+  }
 }
 
 function seekTo(sec) {
@@ -2475,9 +2748,10 @@ function setupVideoSyncLoop() {
   const onFrame = (now, meta) => {
     if (!videoEl.paused && !state.exporting) {
       state.currentTime = meta?.mediaTime ?? videoEl.currentTime;
-      if (state.trimEnd > state.trimStart + 0.2 && state.currentTime >= state.trimEnd) {
-        videoEl.currentTime = state.trimStart;
-        state.currentTime = state.trimStart;
+      const jumpT = advancePlaybackAcrossSegments(state.currentTime);
+      if (jumpT !== null) {
+        videoEl.currentTime = jumpT;
+        state.currentTime = jumpT;
       }
       updateTimecode();
       drawCurrentHud();
@@ -2488,12 +2762,27 @@ function setupVideoSyncLoop() {
   if ("requestVideoFrameCallback" in videoEl) videoEl.requestVideoFrameCallback(onFrame);
   else {
     const raf = () => {
-      if (!videoEl.paused && !state.exporting) { state.currentTime = videoEl.currentTime; updateTimecode(); drawCurrentHud(); renderTimeline(timelineCanvas, state); }
+      if (!videoEl.paused && !state.exporting) {
+        state.currentTime = videoEl.currentTime;
+        const jumpT = advancePlaybackAcrossSegments(state.currentTime);
+        if (jumpT !== null) { videoEl.currentTime = jumpT; state.currentTime = jumpT; }
+        updateTimecode(); drawCurrentHud(); renderTimeline(timelineCanvas, state);
+      }
       requestAnimationFrame(raf);
     };
     requestAnimationFrame(raf);
   }
-  videoEl.addEventListener("seeked", () => { state.currentTime = videoEl.currentTime; updateTimecode(); drawCurrentHud(); renderTimeline(timelineCanvas, state); });
+  const onVideoFrameReady = () => {
+    if (!state.exporting) {
+      state.currentTime = videoEl.currentTime;
+      updateTimecode();
+      drawCurrentHud();
+      renderTimeline(timelineCanvas, state);
+    }
+  };
+  videoEl.addEventListener("seeked", onVideoFrameReady);
+  videoEl.addEventListener("loadeddata", onVideoFrameReady);
+  videoEl.addEventListener("canplay", onVideoFrameReady);
   videoEl.addEventListener("play", updateTimecode);
   videoEl.addEventListener("pause", updateTimecode);
   videoEl.addEventListener("error", () => {
@@ -2536,7 +2825,11 @@ function refreshGpsLabUI() {
 let _summaryProbeSeq = 0;
 function updateExportSummary() {
   if (!state.videoMeta) return;
-  const dur = Math.max(0.2, (state.trimEnd || state.videoMeta.duration_s) - (state.trimStart || 0));
+  const segs = getJoinedExportSegments();
+  const dur = Math.max(0.2, segs.reduce((acc, s) => acc + Math.max(0.1, s.end - s.start), 0));
+  const rangeLabel = segs.length > 1
+    ? `${segs.length} retalls units (${dur.toFixed(1)}s)`
+    : `${formatTimeMMSS(segs[0].start)} → ${formatTimeMMSS(segs[0].end)} (${dur.toFixed(1)}s)`;
   const res = $("expRes").value;
   const aspect = $("expAspect").value;
   const vidFpsChoice = $("expVideoFps")?.value || "original";
@@ -2552,10 +2845,10 @@ function updateExportSummary() {
   if (!state.webMode) {
     const fpsLbl = vidFpsChoice === "original" ? `${srcFps}fps` : `${vidFpsChoice}fps`;
     const enc = `${state.serverInfo?.encoder?.label || "FFmpeg"} · ${dims.width}×${dims.height} @ ${fpsLbl} · ${lensTag}`;
-    $("expSummaryInfo").textContent = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · ${enc}`;
+    $("expSummaryInfo").textContent = `${rangeLabel} · ${enc}`;
     return;
   }
-  const baseTxt = `${formatTimeMMSS(state.trimStart)} → ${formatTimeMMSS(state.trimEnd)} (${dur.toFixed(1)}s) · MP4 ${dims.width}×${dims.height} @ ${outFps}fps (${Math.round(estBps / 1e6)} Mbps · ${estSizeStr}) · ${lensTag}`;
+  const baseTxt = `${rangeLabel} · MP4 ${dims.width}×${dims.height} @ ${outFps}fps (${Math.round(estBps / 1e6)} Mbps · ${estSizeStr}) · ${lensTag}`;
   $("expSummaryInfo").textContent = baseTxt;
   const seq = ++_summaryProbeSeq;
   probeWebEncoderSupport(dims.width, dims.height, outFps, quality, $("expCodec").value).then((info) => {
@@ -2629,6 +2922,7 @@ async function runBrowserMp4Export() {
       muteAudio: $("expMute").checked,
       trimStart: state.trimStart || 0,
       trimEnd: state.trimEnd || state.videoMeta.duration_s,
+      segments: getJoinedExportSegments(),
       drawDemoFn: (cvs, dw, dh, ft) => drawDemoBackdrop(dw, dh, ft, cvs),
       isCancelled: () => state.exportCancelled,
       onProgress: ({ pct, status, sub }) => {
@@ -2686,45 +2980,11 @@ async function runVideoExport() {
     await prewarmMapTiles(state.widgets, state.telemetry);
     const aspect = $("expAspect").value;
     const resolution = $("expRes").value;
-    const tStart = state.trimStart || 0;
-    const tEnd = state.trimEnd || state.videoMeta.duration_s;
-
-    // Pick fastest frame transport: raw_rgba (zero CPU compress!) when overlay <=1920px (always true for MP4!), webp for huge alpha-only exports
+    const segs = getJoinedExportSegments();
     const mode = $("expMode").value;
     const estDims = computeWebExportDimensions(state.videoMeta.width, state.videoMeta.height, resolution, aspect);
     const useRawRgba = (mode === "mp4") || ((estDims.width * estDims.height) <= (1920 * 1200));
     const frameCodec = useRawRgba ? "raw_rgba" : "webp";
-
-    const payload = {
-      path: state.currentVideoPath,
-      mode,
-      resolution,
-      aspect,
-      video_fps: $("expVideoFps")?.value || "original",
-      overlay_fps: Number($("expFps").value),
-      trim_start: tStart,
-      trim_end: tEnd,
-      mute_audio: $("expMute").checked,
-      quality: $("expQuality").value,
-      codec: $("expCodec").value,
-      frame_codec: frameCodec,
-      lens_cfg: state.lens,
-      roll_keyframes: buildRollKeyframes(tStart, tEnd),
-    };
-    const startResp = await fetch("/api/export/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const session = await startResp.json();
-    if (session.error) throw new Error(session.error);
-    state.activeExportJobId = session.job_id;
-
-    const ovW = session.overlay_width || session.width;
-    const ovH = session.overlay_height || session.height;
-    const expCanvas = document.createElement("canvas");
-    expCanvas.width = ovW; expCanvas.height = ovH;
-    const expCtx = expCanvas.getContext("2d", { willReadFrequently: useRawRgba });
 
     // Only remap widget coords if stage was still in 8:7 original while exporting cropped aspect
     const crop = state.lens.aspect === "original" ? getAspectCropRect(aspect) : { x: 0, y: 0, w: 1, h: 1 };
@@ -2736,68 +2996,119 @@ async function runVideoExport() {
       h: w.h / crop.h,
     }));
     const exportState = { ...state, widgets: remappedWidgets };
+    const t0All = performance.now();
+    const partFilenames = [];
+    let finalRes = null;
 
-    const total = session.total_frames;
-    const fps = session.overlay_fps;
-    const t0 = performance.now();
-
-    // 2-stage async pipeline: render frame N+1 on Canvas2D while uploading frame N to FFmpeg GPU!
-    let pendingUpload = null;
-    const uploadFrame = async (body, contentType) => {
-      const r = await fetch(`/api/export/frame?job_id=${session.job_id}`, {
+    for (let sIdx = 0; sIdx < segs.length; sIdx++) {
+      const seg = segs[sIdx];
+      const segPrefix = segs.length > 1 ? `[Retall ${sIdx + 1}/${segs.length}] ` : "";
+      const payload = {
+        path: state.currentVideoPath,
+        mode,
+        resolution,
+        aspect,
+        video_fps: $("expVideoFps")?.value || "original",
+        overlay_fps: Number($("expFps").value),
+        trim_start: seg.start,
+        trim_end: seg.end,
+        mute_audio: $("expMute").checked,
+        quality: $("expQuality").value,
+        codec: $("expCodec").value,
+        frame_codec: frameCodec,
+        lens_cfg: state.lens,
+        roll_keyframes: buildRollKeyframes(seg.start, seg.end),
+      };
+      const startResp = await fetch("/api/export/start", {
         method: "POST",
-        headers: { "Content-Type": contentType },
-        body,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       });
-      if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error(err.error || "Error enviant frame"); }
-    };
+      const session = await startResp.json();
+      if (session.error) throw new Error(session.error);
+      state.activeExportJobId = session.job_id;
 
-    for (let i = 0; i < total; i++) {
-      if (state.exportCancelled) {
-        if (pendingUpload) await pendingUpload.catch(() => {});
-        await fetch("/api/export/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
-        $("expStatusText").textContent = "Exportació cancel·lada.";
-        return;
+      const ovW = session.overlay_width || session.width;
+      const ovH = session.overlay_height || session.height;
+      const expCanvas = document.createElement("canvas");
+      expCanvas.width = ovW; expCanvas.height = ovH;
+      const expCtx = expCanvas.getContext("2d", { willReadFrequently: useRawRgba });
+
+      const total = session.total_frames;
+      const fps = session.overlay_fps;
+      const t0 = performance.now();
+      let pendingUpload = null;
+      const uploadFrame = async (body, contentType) => {
+        const r = await fetch(`/api/export/frame?job_id=${session.job_id}`, {
+          method: "POST",
+          headers: { "Content-Type": contentType },
+          body,
+        });
+        if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error(err.error || "Error enviant frame"); }
+      };
+
+      for (let i = 0; i < total; i++) {
+        if (state.exportCancelled) {
+          if (pendingUpload) await pendingUpload.catch(() => {});
+          await fetch("/api/export/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
+          $("expStatusText").textContent = "Exportació cancel·lada.";
+          return;
+        }
+        renderHudFrame(expCtx, ovW, ovH, exportState, session.trim_start + i / fps);
+
+        let frameBody, contentType;
+        if (useRawRgba) {
+          frameBody = expCtx.getImageData(0, 0, ovW, ovH).data.buffer;
+          contentType = "application/octet-stream";
+        } else {
+          frameBody = await new Promise((res) => expCanvas.toBlob(res, "image/webp", 0.90));
+          contentType = "image/webp";
+        }
+
+        if (pendingUpload) await pendingUpload;
+        pendingUpload = uploadFrame(frameBody, contentType);
+
+        if (i % 4 === 0 || i === total - 1) {
+          const segFrac = (i + 1) / Math.max(1, total);
+          const pct = Math.min(98, Math.round(((sIdx + segFrac) / segs.length) * 100));
+          const elapsed = (performance.now() - t0) / 1000;
+          const speedFps = (i + 1) / Math.max(0.1, elapsed);
+          const eta = Math.max(0, (total - i - 1) / Math.max(0.1, speedFps));
+          $("expPctText").textContent = `${pct}%`;
+          $("expProgressFill").style.width = `${pct}%`;
+          $("expStatusText").textContent = `${segPrefix}Renderitzant overlay (${session.width}×${session.height}) · ${session.encoder}`;
+          $("expSubText").textContent = `Frame ${i + 1}/${total} · ${speedFps.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`;
+        }
       }
-      renderHudFrame(expCtx, ovW, ovH, exportState, session.trim_start + i / fps);
-
-      let frameBody, contentType;
-      if (useRawRgba) {
-        frameBody = expCtx.getImageData(0, 0, ovW, ovH).data.buffer;
-        contentType = "application/octet-stream";
-      } else {
-        frameBody = await new Promise((res) => expCanvas.toBlob(res, "image/webp", 0.90));
-        contentType = "image/webp";
-      }
-
       if (pendingUpload) await pendingUpload;
-      pendingUpload = uploadFrame(frameBody, contentType);
 
-      if (i % 4 === 0 || i === total - 1) {
-        const pct = Math.min(99, Math.round(((i + 1) / total) * 100));
-        const elapsed = (performance.now() - t0) / 1000;
-        const speedFps = (i + 1) / Math.max(0.1, elapsed);
-        const eta = Math.max(0, (total - i - 1) / Math.max(0.1, speedFps));
-        $("expPctText").textContent = `${pct}%`;
-        $("expProgressFill").style.width = `${pct}%`;
-        $("expStatusText").textContent = `Renderitzant overlay (${session.width}×${session.height}) · ${session.encoder}`;
-        $("expSubText").textContent = `Frame ${i + 1}/${total} · ${speedFps.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`;
-      }
+      $("expStatusText").textContent = `${segPrefix}Finalitzant muxing amb FFmpeg GPU...`;
+      const finResp = await fetch("/api/export/finish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
+      const fin = await finResp.json();
+      if (fin.status !== "done") throw new Error(fin.error || "Error finalitzant vídeo");
+      partFilenames.push(fin.output_filename);
+      finalRes = fin;
     }
-    if (pendingUpload) await pendingUpload;
 
-    $("expStatusText").textContent = "Finalitzant muxing MP4 amb FFmpeg GPU...";
-    const finResp = await fetch("/api/export/finish", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: session.job_id }) });
-    const fin = await finResp.json();
-    if (fin.status !== "done") throw new Error(fin.error || "Error finalitzant vídeo");
+    if (partFilenames.length > 1) {
+      $("expStatusText").textContent = `Unint ${partFilenames.length} retalls sense pèrdua amb FFmpeg...`;
+      const catResp = await fetch("/api/export/concat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filenames: partFilenames }),
+      });
+      const catFin = await catResp.json();
+      if (catFin.status !== "done") throw new Error(catFin.error || "Error unint retalls");
+      finalRes = { ...catFin, elapsed_s: ((performance.now() - t0All) / 1000).toFixed(1) };
+    }
 
     $("expPctText").textContent = "100%";
     $("expProgressFill").style.width = "100%";
-    $("expStatusText").textContent = `Completat en ${fin.elapsed_s}s!`;
+    $("expStatusText").textContent = `Completat en ${finalRes.elapsed_s}s!`;
     $("exportDoneBox").style.display = "block";
-    $("expDonePath").textContent = `${fin.output_path} (${(fin.size_bytes / 1048576).toFixed(1)} MB)`;
-    $("expDownloadLink").href = `/api/exports/download/${encodeURIComponent(fin.output_filename)}`;
-    $("expDownloadLink").download = fin.output_filename;
+    $("expDonePath").textContent = `${finalRes.output_path} (${(finalRes.size_bytes / 1048576).toFixed(1)} MB)`;
+    $("expDownloadLink").href = `/api/exports/download/${encodeURIComponent(finalRes.output_filename)}`;
+    $("expDownloadLink").download = finalRes.output_filename;
     showToast("✅ Vídeo exportat correctament!");
   } catch (err) {
     $("expStatusText").textContent = `❌ Error: ${err.message}`;
@@ -3156,28 +3467,62 @@ function bindEvents() {
   $("btnStepFwd").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime + 1 / (state.videoMeta?.fps || 30)); };
   $("playbackRate").onchange = (e) => { videoEl.playbackRate = Number(e.target.value); };
 
-  $("btnTrimIn").onclick = () => { state.trimStart = Math.min(state.currentTime, (state.trimEnd || 9999) - 0.5); renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast(`Inici retall: ${formatTimeMMSS(state.trimStart, true)}`); };
-  $("btnTrimOut").onclick = () => { state.trimEnd = Math.max(state.currentTime, state.trimStart + 0.5); renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast(`Final retall: ${formatTimeMMSS(state.trimEnd, true)}`); };
-  $("btnTrimReset").onclick = () => { state.trimStart = 0; state.trimEnd = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0; renderTimeline(timelineCanvas, state); drawCurrentHud(); showToast("Retall restablert"); };
+  $("btnTrimIn").onclick = () => setSegmentBoundary("in", state.currentTime);
+  $("btnTrimOut").onclick = () => setSegmentBoundary("out", state.currentTime);
+  if ($("btnTrimNudgeBack")) $("btnTrimNudgeBack").onclick = () => nudgeActiveTrimHandle(-1);
+  if ($("btnTrimNudgeFwd")) $("btnTrimNudgeFwd").onclick = () => nudgeActiveTrimHandle(1);
+  if ($("btnSplitSegment")) $("btnSplitSegment").onclick = splitSegmentAtPlayhead;
+  if ($("btnAddSegment")) $("btnAddSegment").onclick = addNewSegmentAtPlayhead;
+  $("btnTrimReset").onclick = resetSegmentsToFull;
+  if ($("btnShortcutsHelp")) $("btnShortcutsHelp").onclick = () => $("shortcutsModal").classList.add("open");
 
   $("btnSnapToggle").onclick = () => { state.snapEnabled = !state.snapEnabled; $("btnSnapToggle").classList.toggle("active", state.snapEnabled); };
   $("btnCleanToggle").onclick = () => { state.cleanPreview = !state.cleanPreview; $("btnCleanToggle").classList.toggle("active", state.cleanPreview); $("editorChrome").classList.toggle("hidden-chrome", state.cleanPreview); };
 
   const tlWrap = $("timelineWrap");
-  let scrubbing = false;
-  const scrubAt = (cx) => {
+  let tlDragMode = null; // null | "scrub" | "in" | "out"
+  const clientXToTime = (cx) => {
     const r = timelineCanvas.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (cx - r.left) / r.width));
-    seekTo(frac * (state.videoMeta?.duration_s || state.telemetry?.duration_s || 0));
+    const frac = Math.max(0, Math.min(1, (cx - r.left) / Math.max(1, r.width)));
+    return frac * getClipDuration();
   };
-  tlWrap.addEventListener("mousedown", (e) => { scrubbing = true; scrubAt(e.clientX); });
-  window.addEventListener("mousemove", (e) => { if (scrubbing) scrubAt(e.clientX); });
-  window.addEventListener("mouseup", () => { scrubbing = false; });
+  const applyTlDrag = (cx) => {
+    const t = clientXToTime(cx);
+    if (tlDragMode === "in" || tlDragMode === "out") {
+      setSegmentBoundary(tlDragMode, t, true);
+      seekTo(tlDragMode === "in" ? getActiveSegment().start : getActiveSegment().end);
+    } else if (tlDragMode === "scrub") {
+      seekTo(t);
+    }
+  };
+  tlWrap.addEventListener("mousedown", (e) => {
+    const ht = hitTestTimelineTrim(timelineCanvas, state, e.clientX);
+    if (ht.hit === "in" || ht.hit === "out") {
+      state.activeSegmentId = ht.segId;
+      state.activeTrimHandle = ht.hit;
+      syncTrimFromActiveSegment();
+      renderSegmentPills();
+      tlDragMode = ht.hit;
+      applyTlDrag(e.clientX);
+    } else {
+      if (ht.hit === "segment" && ht.segId && ht.segId !== state.activeSegmentId) {
+        state.activeSegmentId = ht.segId;
+        syncTrimFromActiveSegment();
+        renderSegmentPills();
+      }
+      tlDragMode = "scrub";
+      applyTlDrag(e.clientX);
+    }
+  });
+  window.addEventListener("mousemove", (e) => { if (tlDragMode) applyTlDrag(e.clientX); });
+  window.addEventListener("mouseup", () => { tlDragMode = null; });
   tlWrap.addEventListener("mousemove", (e) => {
     const r = timelineCanvas.getBoundingClientRect();
     const x = e.clientX - r.left;
-    const frac = Math.max(0, Math.min(1, x / r.width));
-    const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0;
+    const frac = Math.max(0, Math.min(1, x / Math.max(1, r.width)));
+    const dur = getClipDuration();
+    const ht = hitTestTimelineTrim(timelineCanvas, state, e.clientX);
+    tlWrap.style.cursor = (ht.hit === "in" || ht.hit === "out") ? "ew-resize" : "crosshair";
     renderTimeline(timelineCanvas, state, x);
     if (state.telemetry) {
       timelineTooltip.textContent = formatHoverTooltip(state.telemetry, frac * dur, state.global.unitSystem);
@@ -3229,19 +3574,39 @@ function bindEvents() {
 
   window.addEventListener("keydown", (e) => {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    const frameStep = getClipFrameStep();
     if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
     else if (e.key === "k" || e.key === "K") { stopDemoPlayback(); videoEl.pause(); updateTimecode(); }
-    else if (e.key === "l" || e.key === "L") { videoEl.playbackRate = Math.min(2, (videoEl.playbackRate || 1) + 0.5); videoEl.play().catch(() => {}); }
+    else if (e.key === "l" || e.key === "L") { videoEl.playbackRate = Math.min(2, (videoEl.playbackRate || 1) + 0.5); $("playbackRate").value = String(videoEl.playbackRate); videoEl.play().catch(() => {}); }
     else if (e.key === "j" || e.key === "J") { seekTo(state.currentTime - 2); }
-    else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(state.currentTime - (e.shiftKey ? 1 : 1 / 30)); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(state.currentTime + (e.shiftKey ? 1 : 1 / 30)); }
-    else if (e.key === "i" || e.key === "I") { $("btnTrimIn").click(); }
-    else if (e.key === "o" || e.key === "O") { $("btnTrimOut").click(); }
+    else if (e.key === "ArrowLeft" && e.altKey) { e.preventDefault(); nudgeActiveTrimHandle(e.shiftKey ? -10 : -1); }
+    else if (e.key === "ArrowRight" && e.altKey) { e.preventDefault(); nudgeActiveTrimHandle(e.shiftKey ? 10 : 1); }
+    else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(state.currentTime - (e.shiftKey ? 1 : frameStep)); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(state.currentTime + (e.shiftKey ? 1 : frameStep)); }
+    else if (e.key === "Home") { e.preventDefault(); seekTo(getActiveSegment().start); }
+    else if (e.key === "End") { e.preventDefault(); seekTo(getActiveSegment().end); }
+    else if (e.key === "i" || e.key === "I") { setSegmentBoundary("in", state.currentTime); }
+    else if (e.key === "o" || e.key === "O") { setSegmentBoundary("out", state.currentTime); }
+    else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); splitSegmentAtPlayhead(); }
+    else if ((e.key === "n" || e.key === "N") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); addNewSegmentAtPlayhead(); }
+    else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); resetSegmentsToFull(); }
     else if (e.key === "g" || e.key === "G") { $("btnSnapToggle").click(); }
     else if (e.key === "h" || e.key === "H") { $("btnCleanToggle").click(); }
     else if (e.key === "f" || e.key === "F") { e.preventDefault(); toggleStageFullscreen(); }
     else if (e.key === "[") { switchRelativeVideo(-1); }
     else if (e.key === "]") { switchRelativeVideo(1); }
+    else if ((e.key === "e" || e.key === "E") && !e.ctrlKey && !e.metaKey) { e.preventDefault(); $("btnOpenExport").click(); }
+    else if (e.key === "?") { e.preventDefault(); $("shortcutsModal").classList.toggle("open"); }
+    else if (["1", "2", "3", "4"].includes(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const tabs = ["widgets", "lens", "presets", "moments"];
+      const tabId = tabs[Number(e.key) - 1];
+      document.querySelector(`.dock-tab[data-tab="${tabId}"]`)?.click();
+    }
+    else if (e.key === "Escape") {
+      const openModal = document.querySelector(".modal-backdrop.open");
+      if (openModal) openModal.classList.remove("open");
+      else if (state.selectedWidgetId) selectWidget(null);
+    }
     else if (e.key === "Delete" || e.key === "Backspace") { if (state.selectedWidgetId) { e.preventDefault(); deleteSelectedWidget(); } }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }

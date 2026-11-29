@@ -479,6 +479,52 @@ def make_handler(state: GoTelemState):
                     self._send_json(res)
                     return
 
+                if path == "/api/export/concat":
+                    data = self._read_json_body()
+                    filenames = [Path(str(fn)).name for fn in (data.get("filenames") or []) if fn]
+                    if len(filenames) < 2:
+                        self._send_error_json("Need at least 2 parts to concat", status=400)
+                        return
+                    part_paths = [(state.exports_dir / fn).resolve() for fn in filenames]
+                    for pp in part_paths:
+                        if not str(pp).startswith(str(state.exports_dir.resolve())) or not pp.exists():
+                            self._send_error_json(f"Missing export part: {pp.name}", status=404)
+                            return
+                    ext = part_paths[0].suffix or ".mp4"
+                    stem = part_paths[0].stem.split("_gotelem_")[0]
+                    import time as _t
+                    out_name = f"{stem}_gotelem_joined_{_t.strftime('%Y%m%d_%H%M%S')}{ext}"
+                    out_path = state.exports_dir / out_name
+                    list_file = state.exports_dir / f".concat_{_t.time_ns()}.txt"
+                    try:
+                        lines = [f"file '{str(pp).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for pp in part_paths]
+                        list_file.write_text("\n".join(lines), encoding="utf-8")
+                        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
+                        if ext.lower() == ".mp4":
+                            cmd += ["-movflags", "+faststart"]
+                        cmd.append(str(out_path))
+                        proc = subprocess.run(cmd, capture_output=True, text=True)
+                        if proc.returncode != 0 or not out_path.exists():
+                            self._send_error_json(proc.stderr[-300:] or "FFmpeg concat failed", status=500)
+                            return
+                        for pp in part_paths:
+                            try:
+                                pp.unlink()
+                            except OSError:
+                                pass
+                        self._send_json({
+                            "status": "done",
+                            "output_path": str(out_path),
+                            "output_filename": out_name,
+                            "size_bytes": out_path.stat().st_size,
+                        })
+                    finally:
+                        try:
+                            list_file.unlink()
+                        except OSError:
+                            pass
+                    return
+
                 if path == "/api/exports/open-folder":
                     if os.name == "nt":
                         os.startfile(str(state.exports_dir))
