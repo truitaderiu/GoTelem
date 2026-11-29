@@ -14,8 +14,8 @@ import {
   drawHaloText,
   fitFontSize,
   roundedOrChamferPath,
-} from "./themes.js?v=252";
-import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=252";
+} from "./themes.js?v=300";
+import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=300";
 
 const logoBitmapCache = new Map();
 function getCustomLogoImage(dataUrl) {

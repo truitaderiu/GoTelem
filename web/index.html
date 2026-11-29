@@ -3,15 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
   <title>GoTelem Studio — Open Source GoPro Telemetry Overlay</title>
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=300" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-  <input type="file" id="browserFileInput" accept="video/mp4,video/quicktime,.mp4,.MP4,.mov,.MOV" style="display:none;" />
+  <input type="file" id="browserFileInput" multiple accept="video/mp4,video/quicktime,.mp4,.MP4,.mov,.MOV" style="display:none;" />
+  <input type="file" id="templateImportInput" accept="application/json,.json" style="display:none;" />
   <input type="file" id="logoFileInput" accept="image/png,image/svg+xml,image/jpeg,image/webp" style="display:none;" />
   <div class="studio-shell">
 
@@ -21,11 +24,16 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v2.5.2</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.0</button>
         </div>
 
-        <select id="videoSelect" class="video-select" title="Selecciona un vídeo GoPro"></select>
-        <button id="btnBrowseVideo" class="btn btn-sm" data-i18n="openVideo">Obrir vídeo...</button>
+        <div class="video-switcher-group">
+          <button id="btnPrevVideo" class="btn btn-icon btn-sm" title="Vídeo anterior ([)" style="display:none;">◀</button>
+          <select id="videoSelect" class="video-select" title="Selecciona o canvia entre els vídeos oberts"></select>
+          <button id="btnNextVideo" class="btn btn-icon btn-sm" title="Vídeo següent (])" style="display:none;">▶</button>
+          <button id="btnRemoveVideo" class="btn btn-icon btn-sm" title="Treure aquest clip de la sessió" style="display:none;">✕</button>
+        </div>
+        <button id="btnBrowseVideo" class="btn btn-sm" title="Obre un o diversos vídeos MP4/MOV alhora (també pots arrossegar-los aquí)" data-i18n="openVideo">Obrir vídeos...</button>
 
         <button id="btnProxyAction" class="btn btn-sm" style="display:none;"></button>
       </div>
@@ -61,6 +69,19 @@
           </div>
         </div>
 
+        <div class="cloud-toolbar-group" id="cloudToolbarGroup">
+          <button id="btnCloudDrive" class="btn btn-sm cloud-btn" title="Sincronitza opcionalment les teves plantilles i configuració amb Google Drive">
+            <span class="cloud-status-dot offline"></span><span>☁️ Drive</span>
+          </button>
+          <div class="cloud-popover" id="cloudPopover">
+            <div class="cloud-popover-header">
+              <span>☁️ Google Drive Personal</span>
+              <button class="btn btn-icon btn-sm" id="btnCloudClose" aria-label="Tancar">✕</button>
+            </div>
+            <div class="cloud-popover-body" id="cloudPopoverBody"></div>
+          </div>
+        </div>
+
         <button id="btnLang" class="btn btn-sm" title="Canviar idioma">CA</button>
         <button id="btnOpenExport" class="btn btn-primary btn-sm">🎬 <span data-i18n="exportVideo">Exportar Vídeo</span></button>
       </div>
@@ -79,6 +100,10 @@
 
     <!-- CENTER STAGE VIEWPORT -->
     <main class="stage-area" id="stageArea">
+      <div id="stageDropOverlay" class="stage-drop-overlay">
+        <div class="stage-drop-box">📂 Deixa anar els vídeos GoPro (MP4 / MOV) per afegir-los a la sessió</div>
+      </div>
+
       <div id="smartBanner" class="smart-banner hidden">
         <span id="smartBannerText"></span>
         <button id="btnApplySuggested" class="btn btn-primary btn-sm" data-i18n="applyPreset">Aplicar plantilla</button>
@@ -97,31 +122,38 @@
         </div>
       </div>
 
-      <!-- FLOATING TRANSPORT CONTROLS -->
-      <div class="transport-bar">
-        <button id="btnStepBack" class="btn btn-icon btn-sm" title="Frame anterior (←)">⏮</button>
-        <button id="btnPlayPause" class="btn btn-primary btn-sm" style="min-width:64px;">▶ Play</button>
-        <button id="btnStepFwd" class="btn btn-icon btn-sm" title="Frame següent (→)">⏭</button>
+      <!-- FLOATING TRANSPORT CONTROLS (also powers auto-hiding Fullscreen HUD bar!) -->
+      <div class="transport-bar" id="transportBar">
+        <div class="fs-scrub-row" id="fsScrubRow">
+          <span class="fs-clip-title" id="fsClipTitle"></span>
+          <input type="range" id="fsScrubRange" class="fs-scrub-range" min="0" max="1000" step="1" value="0" />
+        </div>
+        <div class="transport-controls-row">
+          <button id="btnStepBack" class="btn btn-icon btn-sm" title="Frame anterior (←)">⏮</button>
+          <button id="btnPlayPause" class="btn btn-primary btn-sm" style="min-width:64px;">▶ Play</button>
+          <button id="btnStepFwd" class="btn btn-icon btn-sm" title="Frame següent (→)">⏭</button>
 
-        <select id="playbackRate" style="padding:4px 6px;">
-          <option value="0.25">0.25×</option>
-          <option value="0.5">0.5×</option>
-          <option value="1" selected>1×</option>
-          <option value="1.5">1.5×</option>
-          <option value="2">2×</option>
-        </select>
+          <select id="playbackRate" style="padding:4px 6px;">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+          </select>
 
-        <div class="timecode" id="timecodeDisplay">00:00.00 / 00:00</div>
-        <div class="divider-v"></div>
+          <div class="timecode" id="timecodeDisplay">00:00.00 / 00:00</div>
+          <div class="divider-v"></div>
 
-        <button id="btnTrimIn" class="btn btn-sm" title="Marcar inici de retall (I)">[ In</button>
-        <button id="btnTrimOut" class="btn btn-sm" title="Marcar final de retall (O)">Out ]</button>
-        <button id="btnTrimReset" class="btn btn-sm" title="Restablir retall">↺</button>
+          <button id="btnTrimIn" class="btn btn-sm" title="Marcar inici de retall (I)">[ In</button>
+          <button id="btnTrimOut" class="btn btn-sm" title="Marcar final de retall (O)">Out ]</button>
+          <button id="btnTrimReset" class="btn btn-sm" title="Restablir retall">↺</button>
 
-        <div class="divider-v"></div>
+          <div class="divider-v"></div>
 
-        <button id="btnSnapToggle" class="btn btn-sm active" title="Imant i guies d'alineació (G)">🧲</button>
-        <button id="btnCleanToggle" class="btn btn-sm" title="Amagar marcs d'edició (H)">👁</button>
+          <button id="btnSnapToggle" class="btn btn-sm active" title="Imant i guies d'alineació (G)">🧲</button>
+          <button id="btnCleanToggle" class="btn btn-sm" title="Amagar marcs d'edició (H)">👁</button>
+          <button id="btnFullscreen" class="btn btn-sm" title="Previsualització a pantalla completa (F)">⛶</button>
+        </div>
       </div>
     </main>
 
@@ -316,6 +348,90 @@
     </div>
   </div>
 
+  <!-- MODAL: CREATE / EDIT CUSTOM TEMPLATE -->
+  <div class="modal-backdrop" id="templateModal">
+    <div class="modal-card" style="max-width:460px;">
+      <div class="modal-head">
+        <span id="tplModalTitle">💾 Nova Plantilla Personalitzada</span>
+        <button class="btn btn-sm btn-icon" data-close-modal="templateModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="prop-group">
+          <div class="prop-row">
+            <label class="prop-label">Nom de la plantilla</label>
+            <input type="text" id="tplInputName" placeholder="Ex: Baqueira 4K Clean" maxlength="60" />
+          </div>
+          <div class="prop-row">
+            <label class="prop-label">Descripció (opcional)</label>
+            <input type="text" id="tplInputDesc" placeholder="Ex: Velocitat, mapa satèl·lit, pista d'esquí i Horizon Lock" maxlength="140" />
+          </div>
+          <div class="prop-row-inline" style="margin-top:8px;">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="tplIncludeGlobal" checked />
+              <span>Incloure estil global (contrast neu, color accent, font, unitats)</span>
+            </label>
+          </div>
+          <div class="prop-row-inline">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="tplIncludeLens" checked />
+              <span>Incloure Lent 8:7 i format d'aspecte actuals</span>
+            </label>
+          </div>
+          <div class="prop-row-inline">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="tplIsDefault" />
+              <span>★ Plantilla per defecte (s'aplica automàticament en obrir GoTelem)</span>
+            </label>
+          </div>
+          <div class="prop-row-inline" id="tplCaptureLayoutRow" style="display:none;margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--accent);">
+              <input type="checkbox" id="tplCaptureLayout" />
+              <span>Substituir el disseny guardat pels widgets i estil actuals de la pantalla</span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close-modal="templateModal">Cancel·lar</button>
+        <button class="btn btn-primary" id="btnSaveTemplateModal">Desar plantilla</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: GOOGLE DRIVE SYNC CONFLICT -->
+  <div class="modal-backdrop" id="cloudConflictModal">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-head">
+        <span>☁️ Versions diferents detectades</span>
+        <button class="btn btn-sm btn-icon" id="btnCloseConflictModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 12px 0;line-height:1.5;">
+          Tant el teu <strong>Google Drive</strong> com <strong>aquest navegador</strong> tenen plantilles o preferències modificades. Tria quina versió vols conservar:
+        </p>
+        <div class="conflict-grid">
+          <div class="conflict-card">
+            <div>
+              <div style="font-weight:800;font-size:13px;">☁️ Google Drive</div>
+              <div id="conflictCloudSummary" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">—</div>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btnConflictUseCloud">📥 Carregar del Drive</button>
+          </div>
+          <div class="conflict-card">
+            <div>
+              <div style="font-weight:800;font-size:13px;">💻 Aquest dispositiu</div>
+              <div id="conflictLocalSummary" style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">—</div>
+            </div>
+            <button class="btn btn-sm" id="btnConflictUseLocal">📤 Pujar al Drive</button>
+          </div>
+        </div>
+        <button class="btn" style="width:100%;margin-top:10px;" id="btnConflictMerge">
+          ➕ Combinar totes les plantilles (sense esborrar res)
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: VERSION HISTORY & QUICK GUIDE (Aritmètic style) -->
   <div class="modal-backdrop" id="versionModal">
     <div class="modal-card">
@@ -325,7 +441,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v2.5.2 — Pistes del Pirineu Offline (2.137 pistes), Horizon Lock 360° estil Quik i Selector FPS</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.0 — Pantalla Completa, Multi-Vídeo, Gestor de Plantilles Pro i Google Drive Sync</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>⛶ Previsualització Fullscreen (<code>F</code>):</b> mira el vídeo amb Lent 8:7 i HUD en temps real a pantalla completa, amb barra de reproducció + línia de temps flotant que s'amaga sola en reproduir.</li>
+            <li><b>🎞️ Sessió Multi-Vídeo instantània:</b> selecciona o arrossega diversos clips MP4/MOV alhora i canvia entre ells amb el desplegable o <code>[</code> / <code>]</code> sense perdre el retall ni tornar a analitzar el GPS.</li>
+            <li><b>⭐ Gestor complet de Plantilles Custom:</b> crear, actualitzar des de l'estat actual, editar/reanomenar, duplicar, marcar com a plantilla per defecte (★), eliminar i importar/exportar en <code>.json</code> (incloent estil global i Lent 8:7).</li>
+            <li><b>☁️ Sincronització opcional amb Google Drive (<code>appDataFolder</code>):</b> sincronitza privadament les teves plantilles, posicions recordades i preferències entre el PC i el Mac (mateixa arquitectura Zero-Knowledge que Aritmètic, amb resolució segura de conflictes).</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v2.5.2 — Pistes del Pirineu Offline (2.137 pistes), Horizon Lock 360° estil Quik i Selector FPS</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>🎿 Base de dades integrada de 2.137 pistes del Pirineu + diagnòstic en viu:</b> Baqueira Beret, Boí Taüll, La Molina, Masella, Grandvalira, Ordino, Pal Arinsal, Espot, Port Ainé, Port del Comte, Vallter, Cerler i Formigal funcionen a l'instant (&lt;40 ms) i sense bloquejos de memòria cau (<code>?v=252</code>), amb estat de diagnòstic dins l'inspector del widget.</li>
             <li><b>Horizon Lock precisió Quik (`atan2(gx, gy)` 360°):</b> correcció exacta independent del pitch (arregla els errors mirant cap avall), filtre de resposta ràpida (<code>sigma=0.65</code>) que clava els sots al fotograma exacte i envolvent de zoom ultra-estable (±2.2s).</li>
@@ -393,6 +518,6 @@
 
   <div class="toast" id="toastEl"></div>
 
-  <script type="module" src="./js/app.js?v=252"></script>
+  <script type="module" src="./js/app.js?v=300"></script>
 </body>
 </html>

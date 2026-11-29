@@ -1,13 +1,14 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
-import { t } from "./i18n.js?v=252";
-import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=252";
-import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=252";
-import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js?v=252";
-import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=252";
-import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=252";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=252";
-import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=252";
+import { t } from "./i18n.js?v=300";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=300";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=300";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab } from "./timeline.js?v=300";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=300";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=300";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=300";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=300";
+import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=300";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -39,11 +40,24 @@ const DEFAULT_FILTERS = {
   repair: 1,
 };
 
+const DEFAULT_EXPORT_PREFS = {
+  resolution: "1080p",
+  aspect: "original",
+  videoFps: "original",
+  overlayFps: "30",
+  codec: "h264",
+  quality: "high",
+};
+
+const PREFS_STORAGE_KEY = "gotelem_prefs_v1";
+
 const state = {
   lang: "ca",
   webMode: false,         // true when hosted statically (e.g. GitHub Pages) without Python backend
   demoPlaying: false,
   demoTimer: null,
+  browserLibrary: [],     // Multi-video session clips in Web Mode: [{ id, name, file, url, size_mb, rawGpmf, videoMeta, telemetry, filterSig, pistesRaw, currentTime, trimStart, trimEnd }]
+  activeBrowserClipId: "demo",
   browserRawGpmf: null,
   browserVideoFile: null,
   browserVideoUrl: null,
@@ -68,11 +82,14 @@ const state = {
   widgets: [],
   rememberedWidgets: {},
   customPatterns: [],
+  activePatternId: null,
+  editingTemplateId: null,
   pistesRaw: null,
   pistesLoading: false,
 
   global: { ...DEFAULT_GLOBAL },
   filters: { ...DEFAULT_FILTERS },
+  exportPrefs: { ...DEFAULT_EXPORT_PREFS },
   lanes: { speed: true, alt: true, g: true },
 
   currentTime: 0,
@@ -174,6 +191,209 @@ function rememberWidgetLayout(w) {
     props: JSON.parse(JSON.stringify(w.props || {})),
   };
   try { localStorage.setItem("gotelem_remembered_widgets", JSON.stringify(state.rememberedWidgets)); } catch {}
+  persistLocalPrefs(true);
+}
+
+// ---- Persistent User Prefs & Google Drive Sync Helpers ----
+function ensurePatternShape(raw, idx = 0) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  return {
+    id: String(p.id || `tpl_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`),
+    name: String(p.name || "Plantilla").trim() || "Plantilla",
+    description: String(p.description || "").trim(),
+    theme: p.theme || "redbull-alpine",
+    customTheme: p.customTheme ? { ...DEFAULT_CUSTOM_THEME, ...p.customTheme } : null,
+    global: p.global ? { ...DEFAULT_GLOBAL, ...p.global } : null,
+    lens: p.lens ? { ...DEFAULT_LENS_CONFIG, ...p.lens } : null,
+    includeGlobal: p.includeGlobal !== false && Boolean(p.global),
+    includeLens: Boolean(p.includeLens && p.lens),
+    widgets: Array.isArray(p.widgets) ? JSON.parse(JSON.stringify(p.widgets)) : [],
+    isDefault: Boolean(p.isDefault),
+    updatedAt: p.updatedAt || new Date().toISOString(),
+  };
+}
+
+function persistLocalPrefs(triggerCloud = true) {
+  try {
+    localStorage.setItem("gotelem_custom_theme", JSON.stringify(state.customTheme));
+    localStorage.setItem("gotelem_remembered_widgets", JSON.stringify(state.rememberedWidgets));
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+      global: state.global,
+      filters: state.filters,
+      exportPrefs: state.exportPrefs,
+      lang: state.lang,
+    }));
+  } catch {}
+  if (triggerCloud) scheduleCloudPush();
+}
+
+function loadLocalPrefs() {
+  try {
+    const savedCt = JSON.parse(localStorage.getItem("gotelem_custom_theme") || "null");
+    if (savedCt && typeof savedCt === "object") state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...savedCt };
+    const savedRem = JSON.parse(localStorage.getItem("gotelem_remembered_widgets") || "null");
+    if (savedRem && typeof savedRem === "object") state.rememberedWidgets = savedRem;
+    const savedPrefs = JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY) || "null");
+    if (savedPrefs && typeof savedPrefs === "object") {
+      if (savedPrefs.global) state.global = { ...DEFAULT_GLOBAL, ...savedPrefs.global };
+      if (savedPrefs.filters) state.filters = { ...DEFAULT_FILTERS, ...savedPrefs.filters };
+      if (savedPrefs.exportPrefs) state.exportPrefs = { ...DEFAULT_EXPORT_PREFS, ...savedPrefs.exportPrefs };
+      if (savedPrefs.lang === "ca" || savedPrefs.lang === "en") state.lang = savedPrefs.lang;
+    }
+  } catch {}
+}
+
+async function persistCustomPatterns(triggerCloud = true) {
+  state.customPatterns = state.customPatterns.map((p, i) => ensurePatternShape(p, i));
+  try { localStorage.setItem("gotelem_patterns", JSON.stringify(state.customPatterns)); } catch {}
+  if (!state.webMode) {
+    try {
+      await fetch("/api/patterns/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ patterns: state.customPatterns }),
+      });
+    } catch {}
+  }
+  if (triggerCloud) scheduleCloudPush();
+}
+
+function buildCloudSnapshot() {
+  return {
+    kind: "gotelem_sync",
+    version: 1,
+    savedAt: new Date().toISOString(),
+    customPatterns: state.customPatterns.map((p, i) => ensurePatternShape(p, i)),
+    customTheme: { ...state.customTheme },
+    rememberedWidgets: JSON.parse(JSON.stringify(state.rememberedWidgets || {})),
+    global: { ...state.global },
+    filters: { ...state.filters },
+    exportPrefs: { ...state.exportPrefs },
+    lang: state.lang,
+  };
+}
+
+function computeSyncFingerprint(snap = null) {
+  const s = snap || buildCloudSnapshot();
+  const patterns = (Array.isArray(s.customPatterns) ? s.customPatterns : []).map((p) => {
+    const norm = ensurePatternShape(p);
+    return {
+      id: norm.id,
+      name: norm.name,
+      description: norm.description,
+      theme: norm.theme,
+      customTheme: norm.customTheme,
+      global: norm.global,
+      lens: norm.lens,
+      includeGlobal: norm.includeGlobal,
+      includeLens: norm.includeLens,
+      widgets: norm.widgets,
+      isDefault: norm.isDefault,
+    };
+  }).sort((a, b) => a.id.localeCompare(b.id));
+  return JSON.stringify({
+    patterns,
+    customTheme: { ...DEFAULT_CUSTOM_THEME, ...(s.customTheme || {}) },
+    rememberedWidgets: s.rememberedWidgets || {},
+    global: { ...DEFAULT_GLOBAL, ...(s.global || {}) },
+    filters: { ...DEFAULT_FILTERS, ...(s.filters || {}) },
+    exportPrefs: { ...DEFAULT_EXPORT_PREFS, ...(s.exportPrefs || {}) },
+    lang: s.lang || "ca",
+  });
+}
+
+function isUntouchedDefaultSyncState() {
+  return (
+    state.customPatterns.length === 0 &&
+    Object.keys(state.rememberedWidgets || {}).length === 0 &&
+    JSON.stringify(state.global) === JSON.stringify(DEFAULT_GLOBAL) &&
+    JSON.stringify(state.filters) === JSON.stringify(DEFAULT_FILTERS) &&
+    JSON.stringify(state.customTheme) === JSON.stringify(DEFAULT_CUSTOM_THEME)
+  );
+}
+
+async function applyCloudSnapshot(cloudData, mode = "replace") {
+  if (!cloudData || typeof cloudData !== "object") return;
+  const remotePatterns = (Array.isArray(cloudData.customPatterns) ? cloudData.customPatterns : []).map((p, i) => ensurePatternShape(p, i));
+
+  if (mode === "merge") {
+    const byId = new Map();
+    const byName = new Map();
+    for (const lp of state.customPatterns.map((p, i) => ensurePatternShape(p, i))) {
+      byId.set(lp.id, lp);
+      byName.set(lp.name.toLowerCase(), lp.id);
+    }
+    for (const rp of remotePatterns) {
+      const existingId = byId.has(rp.id) ? rp.id : byName.get(rp.name.toLowerCase());
+      if (existingId && byId.has(existingId)) {
+        const cur = byId.get(existingId);
+        const curTs = Date.parse(cur.updatedAt || 0) || 0;
+        const remTs = Date.parse(rp.updatedAt || 0) || 0;
+        if (remTs > curTs) byId.set(existingId, { ...rp, id: existingId });
+      } else {
+        byId.set(rp.id, rp);
+        byName.set(rp.name.toLowerCase(), rp.id);
+      }
+    }
+    state.customPatterns = [...byId.values()];
+    if (cloudData.rememberedWidgets && typeof cloudData.rememberedWidgets === "object") {
+      state.rememberedWidgets = { ...cloudData.rememberedWidgets, ...state.rememberedWidgets };
+    }
+    if (JSON.stringify(state.global) === JSON.stringify(DEFAULT_GLOBAL) && cloudData.global) {
+      state.global = { ...DEFAULT_GLOBAL, ...cloudData.global };
+    }
+    if (JSON.stringify(state.customTheme) === JSON.stringify(DEFAULT_CUSTOM_THEME) && cloudData.customTheme) {
+      state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...cloudData.customTheme };
+    }
+  } else {
+    state.customPatterns = remotePatterns;
+    if (cloudData.customTheme) state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...cloudData.customTheme };
+    if (cloudData.rememberedWidgets && typeof cloudData.rememberedWidgets === "object") {
+      state.rememberedWidgets = JSON.parse(JSON.stringify(cloudData.rememberedWidgets));
+    }
+    if (cloudData.global) state.global = { ...DEFAULT_GLOBAL, ...cloudData.global };
+    if (cloudData.filters) state.filters = { ...DEFAULT_FILTERS, ...cloudData.filters };
+    if (cloudData.exportPrefs) state.exportPrefs = { ...DEFAULT_EXPORT_PREFS, ...cloudData.exportPrefs };
+    if (cloudData.lang === "ca" || cloudData.lang === "en") state.lang = cloudData.lang;
+  }
+
+  // Ensure at most one default template
+  let foundDef = false;
+  for (const p of state.customPatterns) {
+    if (p.isDefault) {
+      if (foundDef) p.isDefault = false;
+      else foundDef = true;
+    }
+  }
+
+  await persistCustomPatterns(false);
+  persistLocalPrefs(false);
+  applyLanguage();
+  drawCurrentHud();
+  renderLeftDock();
+  renderInspector();
+}
+
+async function resetLocalSyncedData() {
+  state.customPatterns = [];
+  state.activePatternId = null;
+  state.rememberedWidgets = {};
+  state.customTheme = { ...DEFAULT_CUSTOM_THEME };
+  state.global = { ...DEFAULT_GLOBAL };
+  state.filters = { ...DEFAULT_FILTERS };
+  state.exportPrefs = { ...DEFAULT_EXPORT_PREFS };
+  try {
+    localStorage.removeItem("gotelem_patterns");
+    localStorage.removeItem("gotelem_custom_theme");
+    localStorage.removeItem("gotelem_remembered_widgets");
+    localStorage.removeItem(PREFS_STORAGE_KEY);
+  } catch {}
+  if (!state.webMode) {
+    await persistCustomPatterns(false);
+  }
+  renderLeftDock();
+  renderInspector();
+  drawCurrentHud();
 }
 
 async function ensureSkiPistesLoaded(forceRecompute = false) {
@@ -239,7 +459,17 @@ function applyPreset(presetObj, silent = false) {
   if (!presetObj) return;
   state.themeId = presetObj.theme || state.themeId;
   $("themeSelect").value = state.themeId;
+  if (presetObj.customTheme) {
+    state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...presetObj.customTheme };
+  }
+  if (presetObj.includeGlobal !== false && presetObj.global) {
+    state.global = { ...DEFAULT_GLOBAL, ...presetObj.global };
+  }
+  if (presetObj.includeLens && presetObj.lens) {
+    state.lens = { ...DEFAULT_LENS_CONFIG, ...presetObj.lens };
+  }
   state.widgets = (presetObj.widgets || []).map((w) => createWidget(w.type, w));
+  state.activePatternId = presetObj.id || null;
   state.selectedWidgetId = null;
   if (presetObj.id === "vertical_reels") {
     state.safeArea = "9:16";
@@ -247,7 +477,7 @@ function applyPreset(presetObj, silent = false) {
     renderSafeAreaGuides();
   }
   pushHistory();
-  renderWidgetHandles();
+  layoutStage();
   renderLeftDock();
   renderInspector();
   drawCurrentHud();
@@ -348,14 +578,51 @@ function getEffectiveStageAspect() {
   return srcAr;
 }
 
+function isStageFullscreen() {
+  const area = $("stageArea");
+  return Boolean(area && (document.fullscreenElement === area || document.webkitFullscreenElement === area));
+}
+
+let fsIdleTimer = null;
+function scheduleFsBarAutoHide() {
+  const area = $("stageArea");
+  if (!area) return;
+  clearTimeout(fsIdleTimer);
+  area.classList.remove("fs-idle-hide");
+  if (!isStageFullscreen()) return;
+  const isPlaying = (state.webMode && !state.browserVideoUrl) ? state.demoPlaying : !videoEl.paused;
+  if (!isPlaying) return;
+  fsIdleTimer = setTimeout(() => {
+    const stillPlaying = (state.webMode && !state.browserVideoUrl) ? state.demoPlaying : !videoEl.paused;
+    if (isStageFullscreen() && stillPlaying) area.classList.add("fs-idle-hide");
+  }, 2400);
+}
+
+async function toggleStageFullscreen() {
+  const area = $("stageArea");
+  if (!area) return;
+  try {
+    if (isStageFullscreen()) {
+      if (document.exitFullscreen) await document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } else {
+      if (area.requestFullscreen) await area.requestFullscreen();
+      else if (area.webkitRequestFullscreen) area.webkitRequestFullscreen();
+    }
+  } catch (err) {
+    showToast(`Pantalla completa no disponible: ${err.message || err}`);
+  }
+}
+
 function layoutStage() {
   const area = $("stageArea");
   const frame = $("stageFrame");
+  const isFs = isStageFullscreen();
   const banner = $("smartBanner");
-  const bannerH = banner && !banner.classList.contains("hidden") ? banner.offsetHeight + 8 : 0;
+  const bannerH = !isFs && banner && !banner.classList.contains("hidden") ? banner.offsetHeight + 8 : 0;
   const ar = getEffectiveStageAspect();
-  const maxW = Math.max(240, area.clientWidth - 28);
-  const maxH = Math.max(160, area.clientHeight - 74 - bannerH);
+  const maxW = isFs ? Math.max(320, area.clientWidth) : Math.max(240, area.clientWidth - 28);
+  const maxH = isFs ? Math.max(200, area.clientHeight) : Math.max(160, area.clientHeight - 74 - bannerH);
 
   let fw = maxW, fh = fw / ar;
   if (fh > maxH) { fh = maxH; fw = fh * ar; }
@@ -775,14 +1042,73 @@ function renderLeftDock() {
   }
 
   if (state.leftTab === "presets") {
-    const saveBtn = document.createElement("button");
-    saveBtn.className = "btn btn-primary";
-    saveBtn.style.width = "100%";
-    saveBtn.style.marginBottom = "10px";
-    saveBtn.textContent = `💾 ${t(state.lang, "savePattern")}`;
-    saveBtn.onclick = saveCurrentPattern;
-    container.appendChild(saveBtn);
+    const bar = document.createElement("div");
+    bar.className = "tpl-toolbar";
+    bar.innerHTML = `
+      <button class="btn btn-primary btn-sm" id="btnNewTemplate">💾 Nova plantilla</button>
+      <button class="btn btn-sm btn-icon" id="btnImportTemplates" title="Importar plantilles (.json)">📥</button>
+      <button class="btn btn-sm btn-icon" id="btnExportTemplates" title="Exportar les meves plantilles (.json)">📤</button>
+    `;
+    container.appendChild(bar);
+    bar.querySelector("#btnNewTemplate").onclick = () => openTemplateModal(null);
+    bar.querySelector("#btnImportTemplates").onclick = () => $("templateImportInput")?.click();
+    bar.querySelector("#btnExportTemplates").onclick = exportTemplatesJson;
 
+    // 1. User Custom Templates FIRST (with full CRUD!)
+    const clbl = document.createElement("div");
+    clbl.className = "section-label";
+    clbl.innerHTML = `<span>⭐ ${t(state.lang, "customPatterns")} (${state.customPatterns.length})</span>`;
+    container.appendChild(clbl);
+
+    if (!state.customPatterns.length) {
+      const emptyBox = document.createElement("div");
+      emptyBox.style.cssText = "font-size:11px;color:var(--text-muted);background:var(--bg-elevated);border:1px dashed var(--border-strong);border-radius:8px;padding:10px;line-height:1.45;margin-bottom:8px;";
+      emptyBox.textContent = "Encara no tens plantilles pròpies. Configura els teus widgets, estil i lent i clica «Nova plantilla» per desar-la (i sincronitzar-la a Drive!).";
+      container.appendChild(emptyBox);
+    } else {
+      const clist = document.createElement("div");
+      clist.className = "card-list";
+      const sortedCustom = [...state.customPatterns].sort((a, b) => (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
+      for (const p of sortedCustom) {
+        const card = document.createElement("div");
+        card.className = `preset-card${state.activePatternId === p.id ? " is-active" : ""}`;
+        const lensTag = p.includeLens && p.lens ? `<span class="pc-tag accent">${esc(LENS_PRESETS[p.lens.lens]?.name_ca || p.lens.lens)}</span>` : "";
+        const aspectTag = p.includeLens && p.lens?.aspect && p.lens.aspect !== "original" ? `<span class="pc-tag">${esc(p.lens.aspect)}</span>` : "";
+        card.innerHTML = `
+          <div class="pc-title">
+            <span style="display:flex;align-items:center;gap:2px;min-width:0;overflow:hidden;text-overflow:ellipsis;">
+              <button type="button" class="pc-star-btn${p.isDefault ? " is-default" : ""}" data-act="default" title="${p.isDefault ? "Plantilla per defecte activa" : "Marcar com a plantilla per defecte en obrir"}">${p.isDefault ? "★" : "☆"}</button>
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.name)}</span>
+            </span>
+            <span class="pc-tag">${p.widgets?.length || 0} w</span>
+          </div>
+          ${p.description ? `<div class="pc-desc">${esc(p.description)}</div>` : ""}
+          <div class="pc-meta">
+            <span class="pc-tag">${esc(THEMES[p.theme]?.name || p.theme || "Tema")}</span>
+            ${lensTag}${aspectTag}
+          </div>
+          <div class="pc-actions">
+            <button type="button" class="pc-action-btn" data-act="update" title="Actualitzar aquesta plantilla amb els widgets i estil actuals">💾 Desar</button>
+            <button type="button" class="pc-action-btn" data-act="edit" title="Reanomenar i editar opcions">✏️ Editar</button>
+            <button type="button" class="pc-action-btn" data-act="dup" title="Duplicar plantilla">⧉</button>
+            <button type="button" class="pc-action-btn danger" data-act="del" title="Eliminar plantilla">🗑️</button>
+          </div>
+        `;
+        card.onclick = (ev) => {
+          if (ev.target.closest("button")) return;
+          applyPreset(p);
+        };
+        card.querySelector('[data-act="default"]').onclick = (ev) => { ev.stopPropagation(); toggleDefaultTemplate(p.id); };
+        card.querySelector('[data-act="update"]').onclick = (ev) => { ev.stopPropagation(); updateCustomTemplateFromStage(p.id); };
+        card.querySelector('[data-act="edit"]').onclick = (ev) => { ev.stopPropagation(); openTemplateModal(p.id); };
+        card.querySelector('[data-act="dup"]').onclick = (ev) => { ev.stopPropagation(); duplicateTemplateToCustom(p); };
+        card.querySelector('[data-act="del"]').onclick = (ev) => { ev.stopPropagation(); deleteCustomTemplate(p.id); };
+        clist.appendChild(card);
+      }
+      container.appendChild(clist);
+    }
+
+    // 2. Built-in Professional Presets (with 1-click Clone to Custom!)
     const lbl = document.createElement("div");
     lbl.className = "section-label";
     lbl.textContent = t(state.lang, "builtinPresets");
@@ -792,36 +1118,34 @@ function renderLeftDock() {
     list.className = "card-list";
     for (const p of Object.values(BUILTIN_PRESETS)) {
       const card = document.createElement("div");
-      card.className = "preset-card";
+      card.className = `preset-card${state.activePatternId === p.id ? " is-active" : ""}`;
       const isSug = state.suggestedPresetId === p.id;
       card.innerHTML = `
         <div class="pc-title">
           <span>${state.lang === "ca" ? p.name_ca : p.name_en}</span>
-          ${isSug ? `<span style="font-size:9.5px;color:#04101f;background:var(--accent);padding:1px 5px;border-radius:99px;">RECOMANAT</span>` : ""}
+          <span style="display:flex;align-items:center;gap:4px;">
+            ${isSug ? `<span style="font-size:9px;color:#04101f;background:var(--accent);padding:1px 5px;border-radius:99px;">REC.</span>` : ""}
+            <button type="button" class="btn-reset-mini" data-act="clone" title="Copiar a «Les meves plantilles» per personalitzar-la">⧉ Copiar</button>
+          </span>
         </div>
         <div class="pc-desc">${state.lang === "ca" ? p.desc_ca : p.desc_en}</div>
       `;
-      card.onclick = () => applyPreset(p);
+      card.onclick = (ev) => {
+        if (ev.target.closest("button")) return;
+        applyPreset(p);
+      };
+      card.querySelector('[data-act="clone"]').onclick = (ev) => {
+        ev.stopPropagation();
+        duplicateTemplateToCustom({
+          name: state.lang === "ca" ? p.name_ca : p.name_en,
+          description: state.lang === "ca" ? p.desc_ca : p.desc_en,
+          theme: p.theme,
+          widgets: p.widgets,
+        });
+      };
       list.appendChild(card);
     }
     container.appendChild(list);
-
-    if (state.customPatterns.length) {
-      const clbl = document.createElement("div");
-      clbl.className = "section-label";
-      clbl.textContent = t(state.lang, "customPatterns");
-      container.appendChild(clbl);
-      const clist = document.createElement("div");
-      clist.className = "card-list";
-      for (const p of state.customPatterns) {
-        const card = document.createElement("div");
-        card.className = "preset-card";
-        card.innerHTML = `<div class="pc-title"><span>⭐ ${p.name}</span><span style="font-size:10px;color:var(--text-muted)">${p.widgets?.length || 0} widgets</span></div>`;
-        card.onclick = () => applyPreset(p);
-        clist.appendChild(card);
-      }
-      container.appendChild(clist);
-    }
     return;
   }
 
@@ -1082,25 +1406,28 @@ function renderInspector() {
       </div>` : ""}
     `;
 
-    $("inpUnits").onchange = (e) => { state.global.unitSystem = e.target.value; drawCurrentHud(); renderInspector(); renderLeftDock(); };
+    $("inpUnits").onchange = (e) => { state.global.unitSystem = e.target.value; persistLocalPrefs(true); drawCurrentHud(); renderInspector(); renderLeftDock(); };
     $("inpTimeSync").oninput = (e) => { state.global.timeSyncMs = Number(e.target.value); $("inpTimeSync_val").textContent = `${state.global.timeSyncMs} ms`; drawCurrentHud(); };
+    $("inpTimeSync").onchange = () => persistLocalPrefs(true);
     $("inpSnowBoost").oninput = (e) => { state.global.snowBoost = Number(e.target.value); $("inpSnowBoost_val").textContent = `${Math.round(state.global.snowBoost * 100)}%`; drawCurrentHud(); };
+    $("inpSnowBoost").onchange = () => persistLocalPrefs(true);
     $("inpGlobalOp").oninput = (e) => { state.global.opacity = Number(e.target.value); $("inpGlobalOp_val").textContent = `${Math.round(state.global.opacity * 100)}%`; drawCurrentHud(); };
+    $("inpGlobalOp").onchange = () => persistLocalPrefs(true);
     $("inpGlobalAccent").oninput = (e) => { state.global.accentOverride = e.target.value; drawCurrentHud(); };
-    $("inpGlobalAccent").onchange = () => { pushHistory(); renderInspector(); };
-    $("inpForceGlobalAccent").onchange = (e) => { state.global.forceGlobalAccent = e.target.checked; pushHistory(); renderInspector(); drawCurrentHud(); };
+    $("inpGlobalAccent").onchange = () => { pushHistory(); persistLocalPrefs(true); renderInspector(); };
+    $("inpForceGlobalAccent").onchange = (e) => { state.global.forceGlobalAccent = e.target.checked; pushHistory(); persistLocalPrefs(true); renderInspector(); drawCurrentHud(); };
     if ($("btnUnifyAccents")) $("btnUnifyAccents").onclick = () => {
       state.widgets.forEach((item) => { if (item.props) delete item.props.accentColor; });
       pushHistory(); renderInspector(); drawCurrentHud();
       showToast("Tots els widgets ara segueixen el color global!");
     };
     el.querySelectorAll("[data-global-swatch]").forEach((btn) => {
-      btn.onclick = () => { state.global.accentOverride = btn.dataset.globalSwatch; pushHistory(); renderInspector(); drawCurrentHud(); };
+      btn.onclick = () => { state.global.accentOverride = btn.dataset.globalSwatch; pushHistory(); persistLocalPrefs(true); renderInspector(); drawCurrentHud(); };
     });
-    $("inpFontPack").onchange = (e) => { state.global.fontPack = e.target.value; pushHistory(); drawCurrentHud(); };
+    $("inpFontPack").onchange = (e) => { state.global.fontPack = e.target.value; pushHistory(); persistLocalPrefs(true); drawCurrentHud(); };
 
     const saveCt = () => {
-      try { localStorage.setItem("gotelem_custom_theme", JSON.stringify(state.customTheme)); } catch {}
+      persistLocalPrefs(true);
       drawCurrentHud();
     };
     if ($("ctAcc1")) $("ctAcc1").oninput = (e) => { state.customTheme.accent = e.target.value; saveCt(); };
@@ -1130,10 +1457,12 @@ function renderInspector() {
         const [scope, key] = btn.dataset.reset.split(":");
         if (scope === "g") {
           state.global[key] = DEFAULT_GLOBAL[key];
+          persistLocalPrefs(true);
           renderInspector();
           drawCurrentHud();
         } else if (scope === "f") {
           state.filters[key] = DEFAULT_FILTERS[key];
+          persistLocalPrefs(true);
           reloadTelemetryWithFilters();
         }
         showToast("Valor restablert per defecte");
@@ -1719,6 +2048,7 @@ async function reloadTelemetryWithFilters() {
     state.telemetry = data;
   }
   updateGpsHealthBadge();
+  persistLocalPrefs(true);
   if (state.widgets.some((w) => w.type === "ski_piste")) ensureSkiPistesLoaded(true);
   renderInspector();
   renderLeftDock();
@@ -1847,47 +2177,200 @@ async function loadVideo(filepath) {
   finishVideoSetup(telem);
 }
 
-async function loadBrowserMp4File(file) {
+// ---- Multi-Video Session Library (Instant Switching + Lazy GPMF Cache) ----
+function getFilterSignature() {
+  return JSON.stringify(state.filters);
+}
+
+function saveActiveBrowserClipState() {
+  if (!state.webMode || !state.activeBrowserClipId || state.activeBrowserClipId === "demo") return;
+  const clip = state.browserLibrary.find((c) => c.id === state.activeBrowserClipId);
+  if (!clip) return;
+  clip.currentTime = state.currentTime || 0;
+  clip.trimStart = state.trimStart || 0;
+  clip.trimEnd = state.trimEnd || clip.videoMeta?.duration_s || 0;
+  clip.pistesRaw = state.pistesRaw;
+  clip.telemetry = state.telemetry;
+  clip.filterSig = getFilterSignature();
+}
+
+function refreshBrowserDropdown() {
+  const items = state.browserLibrary.map((c, idx) => ({
+    path: c.id,
+    name: `[${idx + 1}/${state.browserLibrary.length}] ${c.name}`,
+    size_mb: c.size_mb,
+  }));
+  items.push({ path: "demo", name: "Demo Pirineus 8:7 (Sense vídeo privat)", size_mb: "0" });
+  populateVideoDropdown(items, state.activeBrowserClipId || "demo");
+  updateVideoSwitcherButtons();
+}
+
+function updateVideoSwitcherButtons() {
+  const prevBtn = $("btnPrevVideo");
+  const nextBtn = $("btnNextVideo");
+  const remBtn = $("btnRemoveVideo");
+  if (!prevBtn || !nextBtn || !remBtn) return;
+
+  const listCount = state.webMode ? state.browserLibrary.length : state.videos.length;
+  const showNav = listCount > 1;
+  prevBtn.style.display = showNav ? "inline-flex" : "none";
+  nextBtn.style.display = showNav ? "inline-flex" : "none";
+  remBtn.style.display = (state.webMode && state.activeBrowserClipId && state.activeBrowserClipId !== "demo") ? "inline-flex" : "none";
+}
+
+function switchRelativeVideo(delta) {
+  if (state.webMode) {
+    if (state.browserLibrary.length < 2) return;
+    const idx = state.browserLibrary.findIndex((c) => c.id === state.activeBrowserClipId);
+    const nextIdx = idx < 0 ? 0 : (idx + delta + state.browserLibrary.length) % state.browserLibrary.length;
+    activateBrowserClip(state.browserLibrary[nextIdx].id);
+  } else {
+    if (state.videos.length < 2) return;
+    const idx = state.videos.findIndex((v) => v.path === state.currentVideoPath);
+    const nextIdx = idx < 0 ? 0 : (idx + delta + state.videos.length) % state.videos.length;
+    const targetPath = state.videos[nextIdx].path;
+    $("videoSelect").value = targetPath;
+    loadVideo(targetPath);
+  }
+}
+
+async function addBrowserMp4Files(fileList) {
+  const files = [...(fileList || [])].filter((f) => /\.(mp4|mov)$/i.test(f.name) || /^video\//.test(f.type || ""));
+  if (!files.length) {
+    showToast("Selecciona fitxers MP4 o MOV de GoPro");
+    return;
+  }
+  saveActiveBrowserClipState();
+
+  let firstTargetId = null;
+  let addedCount = 0;
+  for (const file of files) {
+    const existing = state.browserLibrary.find((c) => c.name === file.name && c.file.size === file.size);
+    if (existing) {
+      if (!firstTargetId) firstTargetId = existing.id;
+      continue;
+    }
+    const id = `clip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const entry = {
+      id,
+      name: file.name,
+      file,
+      url: URL.createObjectURL(file),
+      size_mb: (file.size / 1048576).toFixed(1),
+      rawGpmf: null,
+      videoMeta: null,
+      telemetry: null,
+      filterSig: null,
+      pistesRaw: null,
+      currentTime: 0,
+      trimStart: 0,
+      trimEnd: 0,
+    };
+    state.browserLibrary.push(entry);
+    addedCount++;
+    if (!firstTargetId) firstTargetId = id;
+  }
+
+  refreshBrowserDropdown();
+  if (firstTargetId) {
+    await activateBrowserClip(firstTargetId);
+    if (addedCount > 1) showToast(`🎞️ ${addedCount} vídeos afegits a la sessió! Canvia-hi amb ◀ / ▶ o [ / ]`);
+  }
+}
+
+async function activateBrowserClip(clipId) {
+  if (clipId === "demo") {
+    saveActiveBrowserClipState();
+    loadDemoSession();
+    return;
+  }
+  const clip = state.browserLibrary.find((c) => c.id === clipId);
+  if (!clip) return;
+
+  saveActiveBrowserClipState();
   stopDemoPlayback();
-  showToast(`Analitzant ${file.name} directament al navegador...`);
+  videoEl.pause();
+
   try {
-    const [raw, detectedFps] = await Promise.all([
-      extractGpmfFromBrowserFile(file),
-      detectMp4VideoFps(file),
-    ]);
-    state.browserRawGpmf = raw;
-    state.browserVideoFile = file;
-    state.browserVideoName = file.name;
-    if (state.browserVideoUrl) URL.revokeObjectURL(state.browserVideoUrl);
-    state.browserVideoUrl = URL.createObjectURL(file);
-    videoEl.src = state.browserVideoUrl;
+    const firstParse = !clip.rawGpmf;
+    if (firstParse) {
+      showToast(`Analitzant ${clip.name} directament al navegador...`);
+      const [raw, detectedFps] = await Promise.all([
+        extractGpmfFromBrowserFile(clip.file),
+        detectMp4VideoFps(clip.file),
+      ]);
+      clip.rawGpmf = raw;
+      clip.detectedFps = detectedFps || 30;
+    }
+
+    state.activeBrowserClipId = clip.id;
+    state.browserRawGpmf = clip.rawGpmf;
+    state.browserVideoFile = clip.file;
+    state.browserVideoUrl = clip.url;
+    state.browserVideoName = clip.name;
+
+    videoEl.src = clip.url;
     await new Promise((res) => {
       videoEl.addEventListener("loadedmetadata", res, { once: true });
       setTimeout(res, 2500);
     });
-    const telem = processTelemetryBrowser(raw, state.filters);
-    state.telemetry = telem;
-    state.videoMeta = {
-      filename: file.name,
-      width: videoEl.videoWidth || 1920,
-      height: videoEl.videoHeight || 1080,
-      duration_s: videoEl.duration || raw.duration_s || 60,
-      fps: detectedFps || 30,
-      video_codec: "LOCAL MP4",
-      size_bytes: file.size,
-    };
-    state.trimStart = 0;
-    state.trimEnd = state.videoMeta.duration_s;
-    state.currentTime = 0;
-    populateVideoDropdown([{ path: "local", name: file.name, size_mb: (file.size / 1048576).toFixed(1) }], "local");
-    finishVideoSetup(telem);
+
+    if (!clip.videoMeta) {
+      clip.videoMeta = {
+        filename: clip.name,
+        width: videoEl.videoWidth || 1920,
+        height: videoEl.videoHeight || 1080,
+        duration_s: videoEl.duration || clip.rawGpmf.duration_s || 60,
+        fps: clip.detectedFps || 30,
+        video_codec: "LOCAL MP4",
+        size_bytes: clip.file.size,
+      };
+      clip.trimStart = 0;
+      clip.trimEnd = clip.videoMeta.duration_s;
+      clip.currentTime = 0;
+    }
+
+    const fSig = getFilterSignature();
+    if (!clip.telemetry || clip.filterSig !== fSig) {
+      clip.telemetry = processTelemetryBrowser(clip.rawGpmf, state.filters);
+      clip.filterSig = fSig;
+    }
+
+    state.telemetry = clip.telemetry;
+    state.videoMeta = clip.videoMeta;
+    state.trimStart = clip.trimStart;
+    state.trimEnd = clip.trimEnd || clip.videoMeta.duration_s;
+    state.currentTime = clip.currentTime || 0;
+    if (state.currentTime > 0 && videoEl.readyState >= 1) {
+      videoEl.currentTime = state.currentTime;
+    }
+
+    refreshBrowserDropdown();
+    finishVideoSetup(clip.telemetry, clip.pistesRaw);
   } catch (err) {
     showToast(`Error llegint MP4: ${err.message}`);
   }
 }
 
+function removeBrowserClip(clipId) {
+  const idx = state.browserLibrary.findIndex((c) => c.id === clipId);
+  if (idx < 0) return;
+  const [removed] = state.browserLibrary.splice(idx, 1);
+  if (removed.url) URL.revokeObjectURL(removed.url);
+  showToast(`Clip tret de la sessió: ${removed.name}`);
+  if (state.browserLibrary.length > 0) {
+    const nextClip = state.browserLibrary[Math.min(idx, state.browserLibrary.length - 1)];
+    activateBrowserClip(nextClip.id);
+  } else {
+    loadDemoSession();
+  }
+}
+
 function loadDemoSession() {
+  stopDemoPlayback();
+  videoEl.pause();
   const raw = createDemoTelemetryRaw();
+  state.activeBrowserClipId = "demo";
   state.browserRawGpmf = raw;
   state.browserVideoFile = null;
   state.browserVideoUrl = null;
@@ -1898,19 +2381,22 @@ function loadDemoSession() {
   state.trimStart = 0;
   state.trimEnd = 60;
   state.currentTime = 24.5;
-  populateVideoDropdown([{ path: "demo", name: "Demo Pirineus 8:7 (Sense vídeo privat)", size_mb: "0" }], "demo");
+  refreshBrowserDropdown();
   finishVideoSetup(telem);
 }
 
-function finishVideoSetup(telem) {
+function finishVideoSetup(telem, restoredPistesRaw = null) {
   updateProxyButton();
   updateGpsHealthBadge();
-  state.pistesRaw = null;
+  updateVideoSwitcherButtons();
+  state.pistesRaw = restoredPistesRaw || null;
   $("smartBanner")?.classList.add("hidden");
   const sug = telem?.suggested_preset;
   state.suggestedPresetId = sug || null;
-  if (!state.widgets.length && sug && BUILTIN_PRESETS[sug]) {
-    applyPreset(BUILTIN_PRESETS[sug], true);
+  if (!state.widgets.length) {
+    const defCustom = state.customPatterns.find((p) => p.isDefault);
+    if (defCustom) applyPreset(defCustom, true);
+    else if (sug && BUILTIN_PRESETS[sug]) applyPreset(BUILTIN_PRESETS[sug], true);
   }
   if (state.widgets.some((w) => w.type === "ski_piste")) {
     ensureSkiPistesLoaded();
@@ -1977,6 +2463,12 @@ function updateTimecode() {
   $("timecodeDisplay").textContent = `${formatTimeMMSS(state.currentTime, true)} / ${formatTimeMMSS(dur)}`;
   const isPlaying = (state.webMode && !state.browserVideoUrl) ? state.demoPlaying : !videoEl.paused;
   $("btnPlayPause").textContent = isPlaying ? "⏸ Pausa" : "▶ Play";
+  const fsRange = $("fsScrubRange");
+  if (fsRange && document.activeElement !== fsRange) {
+    fsRange.value = dur > 0 ? String(Math.round((state.currentTime / dur) * 1000)) : "0";
+  }
+  const fsTitle = $("fsClipTitle");
+  if (fsTitle) fsTitle.textContent = state.videoMeta?.filename || state.browserVideoName || "";
 }
 
 function setupVideoSyncLoop() {
@@ -2318,20 +2810,182 @@ async function runVideoExport() {
   }
 }
 
-async function saveCurrentPattern() {
-  const name = prompt(t(state.lang, "patternNamePrompt"), "El meu estil GoPro");
-  if (!name) return;
-  const pattern = { name, theme: state.themeId, widgets: state.widgets.map(({ type, x, y, w, h, opacity, props }) => ({ type, x, y, w, h, opacity, props })) };
-  if (state.webMode) {
-    state.customPatterns = [...state.customPatterns.filter((p) => p.name !== name), pattern];
-    localStorage.setItem("gotelem_patterns", JSON.stringify(state.customPatterns));
-  } else {
-    const resp = await fetch("/api/patterns", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pattern) });
-    const data = await resp.json();
-    state.customPatterns = data.patterns || [];
+// ---- Custom Templates Pro Manager (Create, Update, Edit/Rename, Duplicate, Default, Delete, JSON I/O) ----
+function snapshotStageForTemplate(includeGlobal = true, includeLens = true) {
+  return {
+    theme: state.themeId,
+    customTheme: state.themeId === "custom" ? { ...state.customTheme } : null,
+    global: includeGlobal ? { ...state.global } : null,
+    lens: includeLens ? { ...state.lens } : null,
+    includeGlobal: Boolean(includeGlobal),
+    includeLens: Boolean(includeLens),
+    widgets: state.widgets.map(({ type, x, y, w, h, opacity, props }) => ({
+      type, x, y, w, h, opacity, props: JSON.parse(JSON.stringify(props || {})),
+    })),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function openTemplateModal(existingId = null) {
+  state.editingTemplateId = existingId;
+  const existing = existingId ? state.customPatterns.find((p) => p.id === existingId) : null;
+  $("tplModalTitle").textContent = existing ? "✏️ Editar Plantilla" : "💾 Nova Plantilla Personalitzada";
+  $("tplInputName").value = existing ? existing.name : `El meu estil ${state.customPatterns.length + 1}`;
+  $("tplInputDesc").value = existing ? (existing.description || "") : "";
+  $("tplIncludeGlobal").checked = existing ? existing.includeGlobal !== false : true;
+  $("tplIncludeLens").checked = existing ? Boolean(existing.includeLens) : true;
+  $("tplIsDefault").checked = existing ? Boolean(existing.isDefault) : false;
+  $("tplCaptureLayoutRow").style.display = existing ? "flex" : "none";
+  $("tplCaptureLayout").checked = false;
+  $("btnSaveTemplateModal").textContent = existing ? "Guardar canvis" : "Crear plantilla";
+  $("templateModal").classList.add("open");
+  setTimeout(() => { $("tplInputName").focus(); $("tplInputName").select(); }, 30);
+}
+
+async function saveTemplateFromModal() {
+  const name = ($("tplInputName").value || "").trim();
+  if (!name) { showToast("Posa un nom a la plantilla"); $("tplInputName").focus(); return; }
+  const description = ($("tplInputDesc").value || "").trim();
+  const includeGlobal = $("tplIncludeGlobal").checked;
+  const includeLens = $("tplIncludeLens").checked;
+  const isDefault = $("tplIsDefault").checked;
+
+  if (isDefault) {
+    state.customPatterns.forEach((p) => { p.isDefault = false; });
   }
+
+  if (state.editingTemplateId) {
+    const target = state.customPatterns.find((p) => p.id === state.editingTemplateId);
+    if (target) {
+      target.name = name;
+      target.description = description;
+      target.includeGlobal = includeGlobal;
+      target.includeLens = includeLens;
+      target.isDefault = isDefault;
+      if ($("tplCaptureLayout").checked) {
+        Object.assign(target, snapshotStageForTemplate(includeGlobal, includeLens));
+      } else {
+        if (includeGlobal && !target.global) target.global = { ...state.global };
+        if (includeLens && !target.lens) target.lens = { ...state.lens };
+        target.updatedAt = new Date().toISOString();
+      }
+      state.activePatternId = target.id;
+    }
+    showToast(`✅ Plantilla «${name}» actualitzada`);
+  } else {
+    const newTpl = ensurePatternShape({
+      id: `tpl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      description,
+      isDefault,
+      ...snapshotStageForTemplate(includeGlobal, includeLens),
+    });
+    state.customPatterns.push(newTpl);
+    state.activePatternId = newTpl.id;
+    showToast(`💾 Plantilla «${name}» creada!`);
+  }
+
+  $("templateModal").classList.remove("open");
+  state.editingTemplateId = null;
+  await persistCustomPatterns(true);
   renderLeftDock();
-  showToast(`Plantilla "${name}" guardada!`);
+}
+
+async function updateCustomTemplateFromStage(id) {
+  const target = state.customPatterns.find((p) => p.id === id);
+  if (!target) return;
+  Object.assign(target, snapshotStageForTemplate(target.includeGlobal !== false, Boolean(target.includeLens)));
+  state.activePatternId = target.id;
+  await persistCustomPatterns(true);
+  renderLeftDock();
+  showToast(`💾 Disseny actual guardat a «${target.name}»`);
+}
+
+async function duplicateTemplateToCustom(src) {
+  const copy = ensurePatternShape({
+    ...JSON.parse(JSON.stringify(src)),
+    id: `tpl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name: `${src.name || "Plantilla"} (còpia)`,
+    isDefault: false,
+    updatedAt: new Date().toISOString(),
+  });
+  state.customPatterns.push(copy);
+  await persistCustomPatterns(true);
+  renderLeftDock();
+  showToast(`⧉ Plantilla «${copy.name}» creada`);
+}
+
+async function toggleDefaultTemplate(id) {
+  const target = state.customPatterns.find((p) => p.id === id);
+  if (!target) return;
+  const nextVal = !target.isDefault;
+  state.customPatterns.forEach((p) => { p.isDefault = false; });
+  target.isDefault = nextVal;
+  target.updatedAt = new Date().toISOString();
+  await persistCustomPatterns(true);
+  renderLeftDock();
+  showToast(nextVal ? `★ «${target.name}» serà la plantilla per defecte en obrir` : "Plantilla per defecte desactivada");
+}
+
+async function deleteCustomTemplate(id) {
+  const target = state.customPatterns.find((p) => p.id === id);
+  if (!target) return;
+  if (!confirm(`Segur que vols eliminar la plantilla «${target.name}»?`)) return;
+  state.customPatterns = state.customPatterns.filter((p) => p.id !== id);
+  if (state.activePatternId === id) state.activePatternId = null;
+  await persistCustomPatterns(true);
+  renderLeftDock();
+  showToast(`🗑️ Plantilla «${target.name}» eliminada`);
+}
+
+function exportTemplatesJson() {
+  if (!state.customPatterns.length) {
+    showToast("No tens cap plantilla personalitzada per exportar");
+    return;
+  }
+  const payload = {
+    kind: "gotelem_templates",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    patterns: state.customPatterns,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "gotelem_plantilles.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  showToast(`📤 ${state.customPatterns.length} plantilla/es exportades`);
+}
+
+async function importTemplatesJson(file) {
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const incoming = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.patterns)
+        ? parsed.patterns
+        : Array.isArray(parsed?.customPatterns)
+          ? parsed.customPatterns
+          : parsed?.widgets
+            ? [parsed]
+            : [];
+    if (!incoming.length) throw new Error("El fitxer no conté plantilles vàlides de GoTelem");
+    let added = 0;
+    for (const raw of incoming) {
+      const norm = ensurePatternShape(raw);
+      norm.id = `tpl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      norm.isDefault = false;
+      state.customPatterns.push(norm);
+      added++;
+    }
+    await persistCustomPatterns(true);
+    renderLeftDock();
+    showToast(`📥 ${added} plantilla/es importades!`);
+  } catch (err) {
+    showToast(`Error important plantilles: ${err.message}`);
+  }
 }
 
 function applyLanguage() {
@@ -2347,22 +3001,97 @@ function debounce(fn, ms) {
 
 function bindEvents() {
   $("videoSelect").onchange = (e) => {
-    if (state.webMode) { if (e.target.value === "demo") loadDemoSession(); }
+    if (state.webMode) activateBrowserClip(e.target.value);
     else loadVideo(e.target.value);
+  };
+
+  $("btnPrevVideo").onclick = () => switchRelativeVideo(-1);
+  $("btnNextVideo").onclick = () => switchRelativeVideo(1);
+  $("btnRemoveVideo").onclick = () => {
+    if (state.webMode && state.activeBrowserClipId && state.activeBrowserClipId !== "demo") {
+      removeBrowserClip(state.activeBrowserClipId);
+    }
   };
 
   $("btnBrowseVideo").onclick = async () => {
     if (state.webMode) { $("browserFileInput").click(); return; }
     const resp = await fetch("/api/videos/browse", { method: "POST" });
     const data = await resp.json();
-    if (!data.cancelled && data.path) { populateVideoDropdown(data.videos, data.path); loadVideo(data.path); }
+    if (!data.cancelled && data.path) {
+      populateVideoDropdown(data.videos, data.path);
+      updateVideoSwitcherButtons();
+      loadVideo(data.path);
+      if (data.paths?.length > 1) showToast(`🎞️ ${data.paths.length} vídeos afegits a la llista!`);
+    }
   };
 
   $("browserFileInput").onchange = (e) => {
-    const f = e.target.files?.[0];
-    if (f) loadBrowserMp4File(f);
+    if (e.target.files?.length) addBrowserMp4Files(e.target.files);
     e.target.value = "";
   };
+
+  $("templateImportInput").onchange = (e) => {
+    const f = e.target.files?.[0];
+    if (f) importTemplatesJson(f);
+    e.target.value = "";
+  };
+
+  $("btnSaveTemplateModal").onclick = saveTemplateFromModal;
+  $("tplInputName").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); saveTemplateFromModal(); }
+  });
+
+  // Drag & Drop multi-video files straight onto the Stage!
+  const stageAreaEl = $("stageArea");
+  let dragDepth = 0;
+  stageAreaEl.addEventListener("dragenter", (e) => {
+    if (!state.webMode || !e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepth++;
+    stageAreaEl.classList.add("drag-over");
+  });
+  stageAreaEl.addEventListener("dragover", (e) => {
+    if (!state.webMode || !e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+  });
+  stageAreaEl.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) stageAreaEl.classList.remove("drag-over");
+  });
+  stageAreaEl.addEventListener("drop", (e) => {
+    dragDepth = 0;
+    stageAreaEl.classList.remove("drag-over");
+    if (!state.webMode || !e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    addBrowserMp4Files(e.dataTransfer.files);
+  });
+
+  // Fullscreen Preview + Auto-hiding transport bar + Scrub slider
+  $("btnFullscreen").onclick = toggleStageFullscreen;
+  const onFsChange = () => {
+    const fs = isStageFullscreen();
+    $("btnFullscreen").classList.toggle("active", fs);
+    $("btnFullscreen").title = fs ? "Sortir de pantalla completa (Esc / F)" : "Previsualització a pantalla completa (F)";
+    if (!fs) {
+      clearTimeout(fsIdleTimer);
+      stageAreaEl.classList.remove("fs-idle-hide");
+    } else {
+      scheduleFsBarAutoHide();
+    }
+    layoutStage();
+    setTimeout(layoutStage, 80);
+  };
+  document.addEventListener("fullscreenchange", onFsChange);
+  document.addEventListener("webkitfullscreenchange", onFsChange);
+  stageAreaEl.addEventListener("mousemove", () => { if (isStageFullscreen()) scheduleFsBarAutoHide(); });
+  videoEl.addEventListener("play", () => { updateTimecode(); scheduleFsBarAutoHide(); });
+  videoEl.addEventListener("pause", () => { updateTimecode(); scheduleFsBarAutoHide(); });
+
+  $("fsScrubRange").addEventListener("input", (e) => {
+    const dur = state.videoMeta?.duration_s || state.telemetry?.duration_s || 0;
+    seekTo((Number(e.target.value) / 1000) * dur);
+    scheduleFsBarAutoHide();
+  });
 
   const themeSel = $("themeSelect");
   for (const th of Object.values(THEMES)) {
@@ -2401,7 +3130,7 @@ function bindEvents() {
     };
   });
 
-  $("btnLang").onclick = () => { state.lang = state.lang === "ca" ? "en" : "ca"; applyLanguage(); };
+  $("btnLang").onclick = () => { state.lang = state.lang === "ca" ? "en" : "ca"; persistLocalPrefs(true); applyLanguage(); };
 
   $("btnApplySuggested").onclick = () => {
     if (state.suggestedPresetId && BUILTIN_PRESETS[state.suggestedPresetId]) applyPreset(BUILTIN_PRESETS[state.suggestedPresetId]);
@@ -2469,9 +3198,27 @@ function bindEvents() {
   $("labSmoothGps").oninput = (e) => { state.filters.smooth_gps = Number(e.target.value); $("labValSmooth").textContent = e.target.value; onLabFilter(); };
   $("btnLabReset").onclick = () => { state.filters = { ...DEFAULT_FILTERS }; reloadTelemetryWithFilters(); showToast("Filtres GPS restablerts"); };
 
-  $("btnOpenExport").onclick = openExportModal;
+  $("btnOpenExport").onclick = () => {
+    if ($("expRes") && state.exportPrefs.resolution) $("expRes").value = state.exportPrefs.resolution;
+    if ($("expVideoFps") && state.exportPrefs.videoFps) $("expVideoFps").value = state.exportPrefs.videoFps;
+    if ($("expFps") && state.exportPrefs.overlayFps) $("expFps").value = state.exportPrefs.overlayFps;
+    if ($("expCodec") && state.exportPrefs.codec) $("expCodec").value = state.exportPrefs.codec;
+    if ($("expQuality") && state.exportPrefs.quality) $("expQuality").value = state.exportPrefs.quality;
+    openExportModal();
+  };
   ["expRes", "expAspect", "expMode", "expVideoFps", "expFps", "expCodec", "expQuality"].forEach((id) => {
-    if ($(id)) $(id).onchange = updateExportSummary;
+    if ($(id)) $(id).onchange = () => {
+      state.exportPrefs = {
+        resolution: $("expRes")?.value || "1080p",
+        aspect: $("expAspect")?.value || "original",
+        videoFps: $("expVideoFps")?.value || "original",
+        overlayFps: $("expFps")?.value || "30",
+        codec: $("expCodec")?.value || "h264",
+        quality: $("expQuality")?.value || "high",
+      };
+      persistLocalPrefs(true);
+      updateExportSummary();
+    };
   });
   $("btnStartExport").onclick = runVideoExport;
   $("btnCancelExport").onclick = () => { state.exportCancelled = true; };
@@ -2492,6 +3239,9 @@ function bindEvents() {
     else if (e.key === "o" || e.key === "O") { $("btnTrimOut").click(); }
     else if (e.key === "g" || e.key === "G") { $("btnSnapToggle").click(); }
     else if (e.key === "h" || e.key === "H") { $("btnCleanToggle").click(); }
+    else if (e.key === "f" || e.key === "F") { e.preventDefault(); toggleStageFullscreen(); }
+    else if (e.key === "[") { switchRelativeVideo(-1); }
+    else if (e.key === "]") { switchRelativeVideo(1); }
     else if (e.key === "Delete" || e.key === "Backspace") { if (state.selectedWidgetId) { e.preventDefault(); deleteSelectedWidget(); } }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); }
@@ -2520,12 +3270,7 @@ function populateVideoDropdown(videos, selectedPath = null) {
 
 // ---- Boot Studio (Auto-detect Local Python Server vs Static GitHub Pages Web Mode!) ----
 async function init() {
-  try {
-    const savedCt = JSON.parse(localStorage.getItem("gotelem_custom_theme") || "null");
-    if (savedCt) state.customTheme = { ...DEFAULT_CUSTOM_THEME, ...savedCt };
-    const savedRem = JSON.parse(localStorage.getItem("gotelem_remembered_widgets") || "null");
-    if (savedRem && typeof savedRem === "object") state.rememberedWidgets = savedRem;
-  } catch {}
+  loadLocalPrefs();
   bindEvents();
   setupVideoSyncLoop();
   setTileLoadedCallback(() => drawCurrentHud());
@@ -2547,8 +3292,10 @@ async function init() {
     const [vidResp, patResp] = await Promise.all([fetch("/api/videos"), fetch("/api/patterns")]);
     const vidData = await vidResp.json();
     const patData = await patResp.json();
-    state.customPatterns = patData.patterns || [];
+    state.customPatterns = (patData.patterns || []).map((p, i) => ensurePatternShape(p, i));
     populateVideoDropdown(vidData.videos || []);
+    updateVideoSwitcherButtons();
+    applyLanguage();
     renderLeftDock();
     renderInspector();
     if (vidData.videos?.length) await loadVideo(vidData.videos[0].path);
@@ -2557,9 +3304,25 @@ async function init() {
     // Standalone Web Mode (GitHub Pages)
     state.webMode = true;
     setDirectTileMode(true);
-    try { state.customPatterns = JSON.parse(localStorage.getItem("gotelem_patterns") || "[]"); } catch { state.customPatterns = []; }
+    try {
+      const rawPats = JSON.parse(localStorage.getItem("gotelem_patterns") || "[]");
+      state.customPatterns = (Array.isArray(rawPats) ? rawPats : []).map((p, i) => ensurePatternShape(p, i));
+    } catch {
+      state.customPatterns = [];
+    }
+    applyLanguage();
     loadDemoSession();
   }
+
+  // Optional Zero-Knowledge Google Drive Sync (same proven appDataFolder protocol as Aritmètic!)
+  initCloudDrive({
+    getCloudSnapshot: buildCloudSnapshot,
+    getSyncFingerprint: computeSyncFingerprint,
+    isUntouchedDefaultState: isUntouchedDefaultSyncState,
+    applyCloudSnapshot,
+    resetLocalSyncedData,
+    showToast,
+  });
 }
 
 init();

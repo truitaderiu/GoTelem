@@ -1,6 +1,6 @@
 // Multi-Channel Telemetry Timeline Canvas & Visual GPS Repair Diff Lab
 
-import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=252";
+import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=300";
 
 // Offscreen static waveform layer cache: avoids redrawing thousands of curve points at 60fps
 let _tlBgCanvas = null;

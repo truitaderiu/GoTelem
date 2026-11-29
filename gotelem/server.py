@@ -143,8 +143,8 @@ class GoTelemState:
         self.patterns_file.write_text(json.dumps(patterns, indent=2), encoding="utf-8")
 
 
-def _open_native_file_dialog() -> str | None:
-    """Open native Windows file dialog to pick any local MP4 without browser upload overhead."""
+def _open_native_file_dialog() -> list[str]:
+    """Open native file dialog to pick one or multiple local MP4/MOV clips without upload overhead."""
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -152,14 +152,14 @@ def _open_native_file_dialog() -> str | None:
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-        path = filedialog.askopenfilename(
-            title="Selecciona un vídeo GoPro (MP4/MOV)",
+        paths = filedialog.askopenfilenames(
+            title="Selecciona un o diversos vídeos GoPro (MP4/MOV)",
             filetypes=[("Vídeos GoPro / MP4", "*.mp4 *.MP4 *.mov *.MOV"), ("Tots els fitxers", "*.*")],
         )
         root.destroy()
-        return path or None
+        return [p for p in paths if p] if paths else []
     except Exception:
-        return None
+        return []
 
 
 def make_handler(state: GoTelemState):
@@ -258,7 +258,7 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "2.5.0",
+                        "version": "3.0.0",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),
@@ -415,8 +415,13 @@ def make_handler(state: GoTelemState):
                     if not chosen:
                         self._send_json({"cancelled": True})
                         return
-                    reg = state.register_video(chosen)
-                    self._send_json({"cancelled": False, "path": reg, "videos": state.scan_videos()})
+                    registered = [state.register_video(c) for c in chosen]
+                    self._send_json({
+                        "cancelled": False,
+                        "path": registered[0],
+                        "paths": registered,
+                        "videos": state.scan_videos(),
+                    })
                     return
 
                 if path == "/api/videos/add":
@@ -482,11 +487,22 @@ def make_handler(state: GoTelemState):
                     self._send_json({"ok": True})
                     return
 
+                if path == "/api/patterns/sync":
+                    data = self._read_json_body()
+                    patterns = data.get("patterns", [])
+                    if not isinstance(patterns, list):
+                        self._send_error_json("patterns must be a list", status=400)
+                        return
+                    state.save_patterns(patterns)
+                    self._send_json({"patterns": patterns})
+                    return
+
                 if path == "/api/patterns":
                     data = self._read_json_body()
                     patterns = state.load_patterns()
+                    pid = data.get("id")
                     name = str(data.get("name", "Custom")).strip() or "Custom"
-                    patterns = [p for p in patterns if p.get("name") != name]
+                    patterns = [p for p in patterns if (pid and p.get("id") != pid) or (not pid and p.get("name") != name)]
                     patterns.append(data)
                     state.save_patterns(patterns)
                     self._send_json({"patterns": patterns})

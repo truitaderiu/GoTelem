@@ -3,7 +3,7 @@
 export const I18N = {
   ca: {
     appSubtitle: "Estudi Open Source de Telemetria GoPro",
-    openVideo: "Obrir vídeo...",
+    openVideo: "Obrir vídeos...",
     noVideos: "Cap vídeo trobat",
     theme: "Tema",
     safeArea: "Guies",
@@ -74,11 +74,11 @@ export const I18N = {
     duplicateWidget: "Duplicar",
     bringFront: "Al davant",
     sendBack: "Al darrere",
-    shortcutsHint: "Espai: Play · I/O: Retall · ←/→: Frame · G: Imant · H: Net · Ctrl+Z: Desfer",
+    shortcutsHint: "Espai: Play · F: Pantalla completa · [/]: Clip · I/O: Retall · ←/→: Frame · G: Imant · H: Net · Ctrl+Z: Desfer",
   },
   en: {
     appSubtitle: "Open Source GoPro Telemetry Studio",
-    openVideo: "Open Video...",
+    openVideo: "Open Videos...",
     noVideos: "No videos found",
     theme: "Theme",
     safeArea: "Guides",
@@ -149,7 +149,7 @@ export const I18N = {
     duplicateWidget: "Duplicate",
     bringFront: "Front",
     sendBack: "Back",
-    shortcutsHint: "Space: Play · I/O: Trim · ←/→: Frame · G: Snap · H: Clean · Ctrl+Z: Undo",
+    shortcutsHint: "Space: Play · F: Fullscreen · [/]: Clip · I/O: Trim · ←/→: Frame · G: Snap · H: Clean · Ctrl+Z: Undo",
   },
 };
 
