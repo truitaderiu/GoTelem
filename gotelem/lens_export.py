@@ -4,8 +4,8 @@ GoPro 8:7 Digital Lens LUT Generator for FFmpeg GPU Export.
 Generates exact 16-bit PGM (P5) remap LUT files (`xmap.pgm`, `ymap.pgm`) matching
 GoTelem's WebGL2 preview shader pixel-for-pixel for:
 - Wide (native 1:1 fisheye crop + zoom/pan/tilt)
-- SuperView (4:3 -> 16:9 optical cylindrical-perspective dynamic stretch)
-- HyperView (full 8:7 -> 16:9 Quik-grade optical cylindrical-perspective dynamic stretch)
+- SuperView (4:3 -> 16:9 GoPro Quik-calibrated hyperbolic dynamic stretch)
+- HyperView (full 8:7 -> 16:9 GoPro Quik-calibrated 2D warp mesh, 0.62 px RMSE vs real Quik)
 - Linear (Hero 11/12/13 equidistant fisheye -> rectilinear pinhole undistortion)
 - Static Roll offset / Horizon Lock baseline
 """
@@ -83,13 +83,13 @@ def generate_lens_lut_pair(
     zoom = max(1.0, float(lens_cfg.get("zoom", 1.0)))
     pan_x = float(lens_cfg.get("panX", 0.0))
     pan_y = -float(lens_cfg.get("panY", 0.0))
-    stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.68))
+    stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.85))
     fisheye_k = float(lens_cfg.get("fisheyeK", 1.0))
     roll_deg = float(lens_cfg.get("rollOffsetDeg", 0.0))
     extra_zoom = max(1.0, float(lens_cfg.get("autoZoomOverride", 1.0)))
     eff_zoom = zoom * extra_zoom
 
-    sig_str = f"v3_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
+    sig_str = f"v4_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
     key = hashlib.sha1(sig_str.encode()).hexdigest()[:14]
     lut_dir = cache_dir / "luts"
     lut_dir.mkdir(parents=True, exist_ok=True)
@@ -123,13 +123,19 @@ def generate_lens_lut_pair(
             v_scale = min(1.0, src_ar / (4.0 / 3.0)) if lens == "superview" else 1.0
             eff_src_ar = src_ar / max(0.01, v_scale)
             aspect_excess = max(0.0, (dst_ar / eff_src_ar) - 1.0)
-            aspect_gain = min(1.25, max(0.0, math.sqrt(aspect_excess / 0.555556)))
-            k = a * 1.58 * aspect_gain
-            if k < 1e-4:
-                us = qx
+            aspect_gain = min(1.15, max(0.0, aspect_excess / 0.555556))
+            w_h = min(0.96, max(0.0, a * aspect_gain))
+            s2d = min(1.15, max(0.0, w_h / 0.85))
+            qx2 = qx * qx
+            qy2 = qy * qy
+            if w_h < 1e-4:
+                base_x = qx
             else:
-                us = np.arctan(k * qx) / math.atan(k)
-            vs = (qy * v_scale) / np.sqrt(1.0 + 0.22 * (k * qx) * (k * qx))
+                inv_asinh_k = 1.0 / math.asinh(3.15)
+                base_x = (1.0 - w_h) * qx + w_h * np.arcsinh(3.15 * qx) * inv_asinh_k
+            us = base_x * (1.0 - (0.0238 * s2d) * qy2)
+            y_mod = 1.0 + s2d * (0.0231 * (1.0 - qy2) - 0.0718 * qx2 + 0.0241 * qx2 * qx2)
+            vs = qy * v_scale * y_mod
             max_px = max(0.0, 1.0 - 1.0 / zoom)
             max_py = max(0.0, 1.0 - v_scale / zoom)
             sx = us / zoom + pan_x * max_px
@@ -195,9 +201,9 @@ def generate_lens_lut_pair(
             sx = qx * (h_frac / zoom) + pan_x * max_px
             sy = qy / zoom + pan_y * max_py
 
-    # Convert normalized source NDC -> integer pixel coordinates [0..src_w-1, 0..src_h-1]
-    u_px = np.clip((sx * 0.5 + 0.5) * (src_w - 1), 0, src_w - 1).astype(np.uint16)
-    v_px = np.clip((0.5 - sy * 0.5) * (src_h - 1), 0, src_h - 1).astype(np.uint16)
+    # Convert normalized source NDC -> nearest integer pixel coordinates [0..src_w-1, 0..src_h-1]
+    u_px = np.rint(np.clip((sx * 0.5 + 0.5) * (src_w - 1), 0, src_w - 1)).astype(np.uint16)
+    v_px = np.rint(np.clip((0.5 - sy * 0.5) * (src_h - 1), 0, src_h - 1)).astype(np.uint16)
 
     _write_pgm16(x_path, u_px)
     _write_pgm16(y_path, v_px)

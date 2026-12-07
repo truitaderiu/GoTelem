@@ -4,10 +4,10 @@
 // - Real .MP4 FastStart (H.264 / HEVC ISO-BMFF) with bit-exact GoPro AAC audio copy
 // - NEVER plays the visible stage <video>
 
-import { Mp4Muxer } from "./mp4-muxer.js?v=311";
-import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=311";
-import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=311";
-import { sampleHorizonAt } from "./themes.js?v=311";
+import { Mp4Muxer } from "./mp4-muxer.js?v=312";
+import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=312";
+import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=312";
+import { sampleHorizonAt } from "./themes.js?v=312";
 
 // ---- Exact Output Dimensions Calculator (matches Python backend compute_output_dimensions) ----
 export function computeWebExportDimensions(srcW, srcH, resolution = "1080p", aspect = "original") {
