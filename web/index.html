@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=310" />
+  <link rel="stylesheet" href="./styles.css?v=311" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.1</button>
         </div>
 
         <div class="video-switcher-group">
@@ -502,7 +502,14 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1 — Eina de Retalls Multi-Clip (Frame a Frame), Seek sense Barres Negres i Crono Blanc</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.1 — HyperView &amp; SuperView Òptic Cilíndric (estil GoPro Quik)</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>🔭 Nou motor HyperView / SuperView sense deformació extrema a les vores:</b> substituïda la corba sinusoïdal (que arribava a <code>7×</code> d'estirament i acceleració brusca de moviment als laterals) per una projecció <b>cilíndrica-perspectiva <code>atan(k·x)/atan(k)</code> + compensació vertical secant</b> calibrada per a l'òptica 8:7 equidistant GoPro (estirament lateral acotat a <code>&lt;2×</code> en 3D i moviment <code>20×</code> més suau i natural en girar la càmera).</li>
+            <li><b>Adaptació automàtica a totes les relacions d'aspecte:</b> escalat automàtic en <code>4:3</code> i <code>8:7</code>, corba convexa corregida per a <b>HyperView Vertical 9:16</b> (centre 1:1 en lloc d'estret), suport de rotació manual d'horitzó i paritat píxel a píxel amb l'exportació LUT d'FFmpeg GPU.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v3.1 — Eina de Retalls Multi-Clip (Frame a Frame), Seek sense Barres Negres i Crono Blanc</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>✂️ Overhaul de Retalls Multi-Clip:</b> arrossega els capçals <code>In/Out</code> directament a la línia de temps, ajusta'ls <b>frame a frame</b> (<code>-1f/+1f</code> o <code>Alt+←/→</code>), divideix clips (<code>S</code>) i uneix diversos retalls (<code>N</code>) en un únic vídeo final (tant en Mode Web com en FFmpeg GPU!).</li>
             <li><b>Zero barres negres en moure el cursor:</b> la lent WebGL2 manté el fotograma processat durant el seek i re-renderitza automàticament en completar cada <code>seeked</code>.</li>
@@ -588,6 +595,6 @@
 
   <div class="toast" id="toastEl"></div>
 
-  <script type="module" src="./js/app.js?v=310"></script>
+  <script type="module" src="./js/app.js?v=311"></script>
 </body>
 </html>

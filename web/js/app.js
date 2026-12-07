@@ -1,14 +1,14 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
-import { t } from "./i18n.js?v=310";
-import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=310";
-import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=310";
-import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=310";
-import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=310";
-import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=310";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=310";
-import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=310";
-import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=310";
+import { t } from "./i18n.js?v=311";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=311";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=311";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=311";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=311";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=311";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=311";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=311";
+import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=311";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -987,7 +987,7 @@ function renderLeftDock() {
         <details class="adv-details">
           <summary>Ajustos òptics avançats</summary>
           ${(L.lens === "superview" || L.lens === "hyperview")
-            ? renderRangeRow("lnStretch", "Intensitat estirament (α)", L.stretchAlpha, 0.1, 0.92, 0.02, `${Math.round(L.stretchAlpha * 100)}%`, "l:stretchAlpha", "Controla la corba d'estirament dinàmic als extrems (mantenint el centre 1:1).")
+            ? renderRangeRow("lnStretch", "Intensitat estirament (α)", L.stretchAlpha, 0.0, 1.0, 0.02, `${Math.round(L.stretchAlpha * 100)}%`, "l:stretchAlpha", "Controla la corba cilíndrica d'estirament dinàmic (0% lineal uniforme, 68% equilibri estil Quik, 100% màxim centre 1:1).")
             : ""}
           ${(L.lens === "linear" || L.lens === "linear_horizon")
             ? renderRangeRow("lnFishK", "Correcció Fisheye", L.fisheyeK, 0, 1.3, 0.05, `${Math.round(L.fisheyeK * 100)}%`, "l:fisheyeK", "Intensitat de la desdistorsió òptica equidistant GoPro Hero 11.")
@@ -1059,7 +1059,14 @@ function renderLeftDock() {
     container.querySelectorAll("[data-reset]").forEach((btn) => {
       btn.onclick = () => {
         const [, key] = btn.dataset.reset.split(":");
-        state.lens[key] = DEFAULT_LENS_CONFIG[key];
+        const activePreset = LENS_PRESETS[state.lens.lens];
+        if (key === "stretchAlpha" && activePreset && (state.lens.lens === "superview" || state.lens.lens === "hyperview")) {
+          state.lens[key] = activePreset.stretch;
+        } else if (key === "fisheyeK" && activePreset && (state.lens.lens === "linear" || state.lens.lens === "linear_horizon")) {
+          state.lens[key] = activePreset.fisheyeK;
+        } else {
+          state.lens[key] = DEFAULT_LENS_CONFIG[key];
+        }
         renderLeftDock(); drawCurrentHud();
       };
     });

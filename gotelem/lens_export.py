@@ -4,8 +4,8 @@ GoPro 8:7 Digital Lens LUT Generator for FFmpeg GPU Export.
 Generates exact 16-bit PGM (P5) remap LUT files (`xmap.pgm`, `ymap.pgm`) matching
 GoTelem's WebGL2 preview shader pixel-for-pixel for:
 - Wide (native 1:1 fisheye crop + zoom/pan/tilt)
-- SuperView (4:3 -> 16:9 smooth sine-blended dynamic stretch)
-- HyperView (full 8:7 -> 16:9 ultra-wide dynamic stretch)
+- SuperView (4:3 -> 16:9 optical cylindrical-perspective dynamic stretch)
+- HyperView (full 8:7 -> 16:9 Quik-grade optical cylindrical-perspective dynamic stretch)
 - Linear (Hero 11/12/13 equidistant fisheye -> rectilinear pinhole undistortion)
 - Static Roll offset / Horizon Lock baseline
 """
@@ -83,13 +83,13 @@ def generate_lens_lut_pair(
     zoom = max(1.0, float(lens_cfg.get("zoom", 1.0)))
     pan_x = float(lens_cfg.get("panX", 0.0))
     pan_y = -float(lens_cfg.get("panY", 0.0))
-    stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.78 if lens == "hyperview" else 0.58))
+    stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.68))
     fisheye_k = float(lens_cfg.get("fisheyeK", 1.0))
     roll_deg = float(lens_cfg.get("rollOffsetDeg", 0.0))
     extra_zoom = max(1.0, float(lens_cfg.get("autoZoomOverride", 1.0)))
     eff_zoom = zoom * extra_zoom
 
-    sig_str = f"v2_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
+    sig_str = f"v3_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
     key = hashlib.sha1(sig_str.encode()).hexdigest()[:14]
     lut_dir = cache_dir / "luts"
     lut_dir.mkdir(parents=True, exist_ok=True)
@@ -110,20 +110,40 @@ def generate_lens_lut_pair(
     zoom = eff_zoom
 
     if lens in ("superview", "hyperview"):
-        a = max(0.0, min(0.94, stretch_alpha))
+        a = max(0.0, min(1.0, stretch_alpha))
+        qx, qy = px, py
+        if abs(roll_rad) > 1e-4:
+            ix = qx * dst_ar
+            iy = qy
+            c_r, s_r = math.cos(roll_rad), math.sin(roll_rad)
+            qx = (c_r * ix - s_r * iy) / dst_ar
+            qy = s_r * ix + c_r * iy
+
         if dst_ar >= src_ar:
-            us = (1.0 - a) * px + a * np.sin((math.pi * 0.5) * px)
             v_scale = min(1.0, src_ar / (4.0 / 3.0)) if lens == "superview" else 1.0
-            vs = py * v_scale
-            sx = us / zoom + pan_x * (1.0 - 1.0 / zoom + 0.35)
-            sy = vs / zoom + pan_y * (1.0 - 1.0 / zoom + 0.35)
+            eff_src_ar = src_ar / max(0.01, v_scale)
+            aspect_excess = max(0.0, (dst_ar / eff_src_ar) - 1.0)
+            aspect_gain = min(1.25, max(0.0, math.sqrt(aspect_excess / 0.555556)))
+            k = a * 1.58 * aspect_gain
+            if k < 1e-4:
+                us = qx
+            else:
+                us = np.arctan(k * qx) / math.atan(k)
+            vs = (qy * v_scale) / np.sqrt(1.0 + 0.22 * (k * qx) * (k * qx))
+            max_px = max(0.0, 1.0 - 1.0 / zoom)
+            max_py = max(0.0, 1.0 - v_scale / zoom)
+            sx = us / zoom + pan_x * max_px
+            sy = vs / zoom + pan_y * max_py
         else:
             ratio = dst_ar / src_ar
-            pack = ratio + (1.0 - ratio) * (0.55 if lens == "hyperview" else 0.35)
-            a_v = a * 0.65
-            us = ((1.0 - a_v) * px + a_v * np.sin((math.pi * 0.5) * px)) * pack
-            sx = us / zoom + pan_x * 0.45
-            sy = py / zoom + pan_y * 0.45
+            pack = ratio + (1.0 - ratio) * (0.50 if lens == "hyperview" else 0.32)
+            ideal_c = min(0.36, max(0.0, 1.0 - (ratio / max(0.01, pack))))
+            c_v = ideal_c * a
+            us = ((1.0 - c_v) * qx + c_v * (qx * qx * qx)) * pack
+            max_px = max(0.0, 1.0 - pack / zoom)
+            max_py = max(0.0, 1.0 - 1.0 / zoom)
+            sx = us / zoom + pan_x * max_px
+            sy = qy / zoom + pan_y * max_py
 
     elif lens in ("linear", "linear_horizon"):
         f_out = 0.94 * zoom

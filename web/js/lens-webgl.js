@@ -27,17 +27,18 @@ uniform float u_dstAspect;     // e.g. 16/9 = 1.7777, 9/16 = 0.5625
 uniform int u_lensMode;        // 0=wide, 1=superview, 2=hyperview, 3=linear, 4=linear_horizon
 uniform float u_zoom;          // >= 1.0
 uniform vec2 u_pan;            // (-1..1, -1..1)
-uniform float u_stretchAlpha;  // dynamic stretch curve intensity (0..0.95)
+uniform float u_stretchAlpha;  // optical dynamic stretch intensity (0..1)
 uniform float u_fisheyeK;      // Hero 11 fisheye correction strength (0..1.4)
 uniform float u_rollRad;       // Horizon Lock counter-roll angle in radians
 uniform float u_autoZoom;      // computed minimum zoom to avoid black borders on rotation
 
-const float HALF_PI = 1.57079632679;
-
-// Smooth C-infinity sine-blended dynamic stretch (1:1 undistorted center, gentle edge expansion)
-float dynamicStretch(float x, float alpha) {
-  float a = clamp(alpha, 0.0, 0.94);
-  return (1.0 - a) * x + a * sin(HALF_PI * x);
+// Optical cylindrical-perspective horizontal dynamic stretch (GoPro Quik-grade HyperView/SuperView):
+// Since GoPro 8:7 Wide is equidistant fisheye (theta_x ~ u_s), u_s(x) = atan(k * x) / atan(k)
+// produces a smooth parabolic magnification S(x) ~ (1 + k^2 * x^2) that NEVER collapses at the edges
+// (unlike sin(pi/2*x), whose derivative vanishes at x=+/-1 causing 7x edge smear & unnatural motion surge).
+float opticalStretchX(float x, float k) {
+  if (k < 0.0001) return x;
+  return atan(k * x) / atan(k);
 }
 
 // Map normalized output [-1,1]x[-1,1] to normalized source [-1,1]x[-1,1]
@@ -45,24 +46,47 @@ vec2 mapOptical(vec2 ndc) {
   float effZoom = max(1.0, u_zoom) * max(1.0, u_autoZoom);
   vec2 p = ndc;
 
-  // 1. Dynamic Non-Linear Stretch for SuperView (1) & HyperView (2)
+  // 1. Optical Cylindrical Dynamic Stretch for SuperView (1) & HyperView (2)
   if (u_lensMode == 1 || u_lensMode == 2) {
-    float alpha = u_stretchAlpha;
+    float alpha = clamp(u_stretchAlpha, 0.0, 1.0);
+    vec2 q = p;
+    if (abs(u_rollRad) > 0.0001) {
+      vec2 iso = vec2(q.x * u_dstAspect, q.y);
+      float c = cos(u_rollRad), s = sin(u_rollRad);
+      iso = vec2(c * iso.x - s * iso.y, s * iso.x + c * iso.y);
+      q = vec2(iso.x / u_dstAspect, iso.y);
+    }
+
     if (u_dstAspect >= u_srcAspect) {
-      // Landscape SuperView / HyperView: pack full 4:3 or 8:7 height into wider aspect
-      float us = dynamicStretch(p.x, alpha);
+      // Landscape SuperView / HyperView: pack 4:3 or full 8:7 height smoothly into wider aspect
       // SuperView uses central 4:3 vertical crop of 8:7 (ratio 6/7 = 0.8571); HyperView uses full 8:7 (1.0)
       float vScale = (u_lensMode == 1) ? min(1.0, (u_srcAspect / 1.333333)) : 1.0;
-      float vs = p.y * vScale;
-      vec2 s = vec2(us, vs) / effZoom + u_pan * (1.0 - 1.0 / effZoom + 0.35);
-      return s;
+      float effSrcAspect = u_srcAspect / max(0.01, vScale);
+      // Scale stretch strength with actual aspect ratio expansion (0 when dst == effSrc!)
+      float aspectExcess = max(0.0, (u_dstAspect / effSrcAspect) - 1.0);
+      float aspectGain = clamp(sqrt(aspectExcess / 0.555556), 0.0, 1.25);
+
+      float k = alpha * 1.58 * aspectGain;
+      float us = opticalStretchX(q.x, k);
+      // Subtle cylindrical secant vertical compensation: keeps 100% center V-FOV while balancing
+      // outer/corner proportions and reducing fisheye barrel curvature during camera motion.
+      float vs = (q.y * vScale) / sqrt(1.0 + 0.22 * (k * q.x) * (k * q.x));
+
+      float maxPanX = max(0.0, 1.0 - 1.0 / effZoom);
+      float maxPanY = max(0.0, 1.0 - vScale / effZoom);
+      return vec2(us / effZoom + u_pan.x * maxPanX, vs / effZoom + u_pan.y * maxPanY);
     } else {
-      // Vertical 9:16 "Vertical SuperView / HyperView": pack extra horizontal 8:7 FOV smoothly!
+      // Vertical 9:16 / Square 1:1 "Vertical SuperView / HyperView":
+      // Convex curve keeps center near 1:1 natural while packing extra peripheral 8:7 FOV smoothly at edges.
       float ratio = u_dstAspect / u_srcAspect;
-      float pack = mix(ratio, 1.0, (u_lensMode == 2) ? 0.55 : 0.35);
-      float us = dynamicStretch(p.x, alpha * 0.65) * pack;
-      float vs = p.y;
-      return vec2(us, vs) / effZoom + u_pan * 0.45;
+      float pack = mix(ratio, 1.0, (u_lensMode == 2) ? 0.50 : 0.32);
+      float idealC = clamp(1.0 - (ratio / max(0.01, pack)), 0.0, 0.36);
+      float c = idealC * alpha;
+      float us = ((1.0 - c) * q.x + c * q.x * q.x * q.x) * pack;
+      float vs = q.y;
+      float maxPanX = max(0.0, 1.0 - pack / effZoom);
+      float maxPanY = max(0.0, 1.0 - 1.0 / effZoom);
+      return vec2(us / effZoom + u_pan.x * maxPanX, vs / effZoom + u_pan.y * maxPanY);
     }
   }
 
@@ -155,8 +179,8 @@ void main() {
 
 export const LENS_PRESETS = {
   wide: { id: "wide", modeInt: 0, name_ca: "Wide (Natiu 122°)", name_en: "Wide (Native 122°)", desc_ca: "Retall pur 1:1 del sensor 8:7 sense deformar", stretch: 0.0, fisheyeK: 0.0 },
-  superview: { id: "superview", modeInt: 1, name_ca: "SuperView (4:3→16:9)", name_en: "SuperView (4:3→16:9)", desc_ca: "Estirament dinàmic suau: centre 1:1 natural, vores amples", stretch: 0.58, fisheyeK: 0.0 },
-  hyperview: { id: "hyperview", modeInt: 2, name_ca: "HyperView (8:7→16:9)", name_en: "HyperView (8:7→16:9)", desc_ca: "Tot el FOV vertical del 8:7 dins 16:9 (sensació màxima de velocitat)", stretch: 0.78, fisheyeK: 0.0 },
+  superview: { id: "superview", modeInt: 1, name_ca: "SuperView (4:3→16:9)", name_en: "SuperView (4:3→16:9)", desc_ca: "Estirament òptic cilíndric suau: centre natural i moviment fluït", stretch: 0.68, fisheyeK: 0.0 },
+  hyperview: { id: "hyperview", modeInt: 2, name_ca: "HyperView (8:7→16:9)", name_en: "HyperView (8:7→16:9)", desc_ca: "Tot el FOV vertical del 8:7 dins 16:9 amb projecció cilíndrica estil Quik", stretch: 0.68, fisheyeK: 0.0 },
   linear: { id: "linear", modeInt: 3, name_ca: "Linear (Sense Fisheye)", name_en: "Linear (No Fisheye)", desc_ca: "Correcció òptica rectilínia perquè l'horitzó i arbres siguin rectes", stretch: 0.0, fisheyeK: 1.0 },
   linear_horizon: { id: "linear_horizon", modeInt: 4, name_ca: "Linear + Horizon Lock", name_en: "Linear + Horizon Lock", desc_ca: "Correcció Linear + anivellament automàtic 3D amb sensor GRAV", stretch: 0.0, fisheyeK: 1.0 },
 };
@@ -175,7 +199,7 @@ export const DEFAULT_LENS_CONFIG = {
   zoom: 1.0,
   panX: 0.0,
   panY: 0.0,
-  stretchAlpha: 0.78,
+  stretchAlpha: 0.68,
   fisheyeK: 1.0,
   horizonLockMode: "360", // "360" | "45" | "25"
   autoZoom: true,
