@@ -267,7 +267,9 @@ def process_telemetry(
     raw_teleport_cnt = 0
     for i in range(1, n_gps):
         p0, p1 = raw_gps[i - 1], raw_gps[i]
-        if abs(p0["lat"]) > 1e-5 and abs(p1["lat"]) > 1e-5:
+        p0_valid = not (abs(p0["lat"]) < 1e-5 and abs(p0["lon"]) < 1e-5)
+        p1_valid = not (abs(p1["lat"]) < 1e-5 and abs(p1["lon"]) < 1e-5)
+        if p0_valid and p1_valid:
             d_raw = haversine_m(p0["lat"], p0["lon"], p1["lat"], p1["lon"])
             if d_raw > raw_max_jump_m:
                 raw_max_jump_m = d_raw
@@ -500,6 +502,8 @@ def process_telemetry(
             tp = _interp_stream(raw_temp, t, ["c"])
             iso = _interp_stream(raw_iso, t, ["iso"])
             sh = _interp_stream(raw_shutter, t, ["s"])
+            wd = _interp_stream(raw_wind, t, ["level"])
+            au = _interp_stream(raw_audio, t, ["rms", "peak"]) if raw_audio else {"rms": -60.0}
             points.append({
                 "t": round(t, 3), "utc": None,
                 "lat": 0.0, "lon": 0.0, "alt": 0.0,
@@ -510,7 +514,7 @@ def process_telemetry(
                 "g_lon": round(ac["lon_g"], 3), "g_vert": round(ac["vert_g"], 3),
                 "roll": round(gr["roll"], 1), "pitch": round(gr["pitch"], 1),
                 "temp_c": round(tp["c"], 1), "iso": int(round(iso["iso"])),
-                "shutter": round(sh["s"], 6), "wind": 0.0, "audio_db": -60.0,
+                "shutter": round(sh["s"], 6), "wind": round(wd["level"], 1), "audio_db": round(au["rms"], 1),
             })
 
     speeds = [p["speed_kmh"] for p in points]
@@ -697,32 +701,33 @@ def export_telemetry_data(processed: dict[str, Any], fmt: str, title: str = "GoT
 
     if fmt == "geojson":
         coords = [[p["lon"], p["lat"], p["alt"]] for p in pts if not (p["lat"] == 0 and p["lon"] == 0)]
+        features: list[dict[str, Any]] = []
+        if len(coords) >= 2:
+            features.append({
+                "type": "Feature",
+                "properties": {
+                    "name": title,
+                    "camera": processed.get("camera_model"),
+                    "stats": processed.get("stats"),
+                },
+                "geometry": {"type": "LineString", "coordinates": coords},
+            })
+        features.extend(
+            {
+                "type": "Feature",
+                "properties": {
+                    "t": p["t"], "speed_kmh": p["speed_kmh"],
+                    "alt": p["alt"], "slope": p["slope"],
+                    "g_total": p["g_total"], "dop": p["dop"],
+                },
+                "geometry": {"type": "Point", "coordinates": [p["lon"], p["lat"], p["alt"]]},
+            }
+            for p in pts[::5]
+            if not (p["lat"] == 0 and p["lon"] == 0)
+        )
         fc = {
             "type": "FeatureCollection",
-            "features": [
-                {
-                    "type": "Feature",
-                    "properties": {
-                        "name": title,
-                        "camera": processed.get("camera_model"),
-                        "stats": processed.get("stats"),
-                    },
-                    "geometry": {"type": "LineString", "coordinates": coords},
-                },
-                *[
-                    {
-                        "type": "Feature",
-                        "properties": {
-                            "t": p["t"], "speed_kmh": p["speed_kmh"],
-                            "alt": p["alt"], "slope": p["slope"],
-                            "g_total": p["g_total"], "dop": p["dop"],
-                        },
-                        "geometry": {"type": "Point", "coordinates": [p["lon"], p["lat"], p["alt"]]},
-                    }
-                    for p in pts[::5]
-                    if not (p["lat"] == 0 and p["lon"] == 0)
-                ],
-            ],
+            "features": features,
         }
         return json.dumps(fc, indent=2).encode("utf-8"), "application/geo+json", "geojson"
 

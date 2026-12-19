@@ -69,8 +69,11 @@ async function loadPyreneesOfflineDb() {
   if (!_pyreneesDbPromise) {
     const url = new URL("../data/pyrenees_pistes.json?v=312", import.meta.url).href;
     _pyreneesDbPromise = fetch(url)
-      .then((r) => (r.ok ? r.json() : null))
-      .catch(() => null);
+      .then((r) => {
+        if (!r.ok) { _pyreneesDbPromise = null; return null; }
+        return r.json();
+      })
+      .catch(() => { _pyreneesDbPromise = null; return null; });
   }
   return _pyreneesDbPromise;
 }

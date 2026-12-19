@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +25,19 @@ import numpy as np
 def _write_pgm16(path: Path, arr_u16: np.ndarray) -> None:
     h, w = arr_u16.shape
     header = f"P5\n{w} {h}\n65535\n".encode("ascii")
-    # PGM P5 16-bit is big-endian unsigned short (>u2)
-    with open(path, "wb") as f:
-        f.write(header)
-        f.write(arr_u16.astype(">u2", copy=False).tobytes())
+    # PGM P5 16-bit is big-endian unsigned short (>u2); write atomically to avoid partial reads
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(header)
+            f.write(arr_u16.astype(">u2", copy=False).tobytes())
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def compute_auto_zoom_for_roll(src_ar: float, dst_ar: float, roll_rad: float) -> float:
@@ -64,6 +75,8 @@ def build_horizon_rotate_expr(roll_keyframes: list[tuple[float, float]]) -> str:
         slope = (rad1 - rad0) / dt
         seg = f"({rad0:.5f}+{slope:.5f}*(t-{t0:.3f}))"
         expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    if roll_keyframes[0][0] > 0.001:
+        expr = f"if(lt(t,{roll_keyframes[0][0]:.3f}),{math.radians(roll_keyframes[0][1]):.5f},{expr})"
     return expr
 
 
@@ -86,10 +99,24 @@ def generate_lens_lut_pair(
     stretch_alpha = float(lens_cfg.get("stretchAlpha", 0.85))
     fisheye_k = float(lens_cfg.get("fisheyeK", 1.0))
     roll_deg = float(lens_cfg.get("rollOffsetDeg", 0.0))
-    extra_zoom = max(1.0, float(lens_cfg.get("autoZoomOverride", 1.0)))
-    eff_zoom = zoom * extra_zoom
+    roll_rad = math.radians(roll_deg)
 
-    sig_str = f"v4_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.3f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
+    src_ar = src_w / max(1.0, float(src_h))
+    dst_ar = out_w / max(1.0, float(out_h))
+
+    if "autoZoomOverride" in lens_cfg and lens_cfg["autoZoomOverride"] is not None:
+        extra_zoom = max(1.0, float(lens_cfg["autoZoomOverride"]))
+    elif lens_cfg.get("autoZoom", True) and abs(roll_deg) > 0.05:
+        extra_zoom = compute_auto_zoom_for_roll(src_ar, dst_ar, abs(roll_rad))
+    else:
+        extra_zoom = 1.0
+
+    # When rendering a padded intermediate canvas for dynamic FFmpeg `rotate` (ow=target_w, oh=target_h),
+    # divide focal zoom by lut_pad_scale so pixel angular density matches the unpadded output exactly.
+    lut_pad_scale = max(1.0, float(lens_cfg.get("lutPadScale", 1.0)))
+    eff_zoom = max(0.15, (zoom * extra_zoom) / lut_pad_scale)
+
+    sig_str = f"v5_{src_w}x{src_h}_{out_w}x{out_h}_{lens}_{eff_zoom:.4f}_{pan_x:.3f}_{pan_y:.3f}_{stretch_alpha:.3f}_{fisheye_k:.3f}_{roll_deg:.2f}"
     key = hashlib.sha1(sig_str.encode()).hexdigest()[:14]
     lut_dir = cache_dir / "luts"
     lut_dir.mkdir(parents=True, exist_ok=True)
@@ -98,15 +125,11 @@ def generate_lens_lut_pair(
     if x_path.exists() and y_path.exists():
         return x_path, y_path
 
-    src_ar = src_w / max(1.0, float(src_h))
-    dst_ar = out_w / max(1.0, float(out_h))
-
-    # Normalized destination coordinates NDC [-1, 1], with +1 = top, -1 = bottom
-    xs = np.linspace(-1.0, 1.0, out_w, dtype=np.float32)
-    ys = np.linspace(1.0, -1.0, out_h, dtype=np.float32)
+    # Normalized destination pixel-center coordinates NDC [-1, 1], with +1 = top, -1 = bottom (matches WebGL2 gl_FragCoord)
+    xs = np.linspace(-1.0 + 1.0 / out_w, 1.0 - 1.0 / out_w, out_w, dtype=np.float32)
+    ys = np.linspace(1.0 - 1.0 / out_h, -1.0 + 1.0 / out_h, out_h, dtype=np.float32)
     px, py = np.meshgrid(xs, ys)
 
-    roll_rad = math.radians(roll_deg)
     zoom = eff_zoom
 
     if lens in ("superview", "hyperview"):
@@ -202,8 +225,13 @@ def generate_lens_lut_pair(
             sy = qy / zoom + pan_y * max_py
 
     # Convert normalized source NDC -> nearest integer pixel coordinates [0..src_w-1, 0..src_h-1]
+    # Mark out-of-bounds pixels as 65535 so FFmpeg `remap` fills them cleanly with black instead of smearing edges.
+    oob = (sx < -1.0) | (sx > 1.0) | (sy < -1.0) | (sy > 1.0)
     u_px = np.rint(np.clip((sx * 0.5 + 0.5) * (src_w - 1), 0, src_w - 1)).astype(np.uint16)
     v_px = np.rint(np.clip((0.5 - sy * 0.5) * (src_h - 1), 0, src_h - 1)).astype(np.uint16)
+    if src_w < 65535 and src_h < 65535:
+        u_px[oob] = 65535
+        v_px[oob] = 65535
 
     _write_pgm16(x_path, u_px)
     _write_pgm16(y_path, v_px)

@@ -164,6 +164,12 @@ vec2 mapOptical(vec2 ndc) {
   return s;
 }
 
+// Subtle 8-bit triangular PDF dither (±0.5/255) via Interleaved Gradient Noise.
+// Breaks smooth 8-bit sky banding before H.264/HEVC DCT compression without affecting alpha or HUD crispness.
+float ignNoise(vec2 p) {
+  return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
 void main() {
   // WebGL v_uv.y=1 is top of canvas, v_uv.y=0 is bottom; map to NDC +1=top, -1=bottom
   vec2 ndc = vec2(v_uv.x * 2.0 - 1.0, v_uv.y * 2.0 - 1.0);
@@ -176,12 +182,15 @@ void main() {
     vid = vec4(0.02, 0.03, 0.05, 1.0);
   } else {
     vid = texture(u_tex, texUv);
+    vec2 px = floor(gl_FragCoord.xy);
+    float dither = (ignNoise(px) + ignNoise(px + vec2(47.0, 17.0)) - 1.0) * (0.5 / 255.0);
+    vid.rgb = clamp(vid.rgb + dither, 0.0, 1.0);
   }
 
   if (u_hasHud == 1) {
-    // Single-pass GPU HUD alpha composite (eliminates 33MB/frame GPU->CPU->GPU 2D canvas readback!)
+    // Single-pass GPU HUD premultiplied Porter-Duff composite (eliminates dark bilinear fringes & 2D readbacks!)
     vec4 hud = texture(u_hudTex, vec2(v_uv.x, 1.0 - v_uv.y));
-    outColor = vec4(mix(vid.rgb, hud.rgb, hud.a), 1.0);
+    outColor = vec4(clamp(hud.rgb + vid.rgb * (1.0 - hud.a), 0.0, 1.0), 1.0);
   } else {
     outColor = vid;
   }
@@ -240,7 +249,6 @@ export function computeAutoZoomForRoll(srcAspect, dstAspect, rollRad) {
   const rotW = dstAspect * c + 1.0 * s;
   const rotH = dstAspect * s + 1.0 * c;
   // Unrotated inscribed baseline inside the source sensor frame
-  const baseW = Math.max(dstAspect, srcAspect);
   const scaleX = rotW / Math.max(0.1, dstAspect >= srcAspect ? dstAspect : srcAspect);
   const scaleY = rotH / (dstAspect >= srcAspect ? (dstAspect / Math.max(0.1, srcAspect)) : 1.0);
   // Also guarantee corners stay inside the unrotated destination crop envelope
@@ -290,6 +298,7 @@ export class WebGLLensRenderer {
     this.prog = prog;
 
     const buf = gl.createBuffer();
+    this._vbo = buf;
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const loc = gl.getAttribLocation(prog, "a_pos");
@@ -336,7 +345,7 @@ export class WebGLLensRenderer {
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.hudTex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     if (this._hudW === hudCanvas.width && this._hudH === hudCanvas.height && this._hudW > 0) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
     } else {
@@ -349,6 +358,21 @@ export class WebGLLensRenderer {
 
   clearHudTexture() {
     this._hasHud = false;
+  }
+
+  dispose() {
+    if (!this.gl) return;
+    const gl = this.gl;
+    try {
+      if (this.tex) gl.deleteTexture(this.tex);
+      if (this.hudTex) gl.deleteTexture(this.hudTex);
+      if (this._vbo) gl.deleteBuffer(this._vbo);
+      if (this.prog) gl.deleteProgram(this.prog);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {}
+    this.ready = false;
+    this._hasHud = false;
+    this.gl = null;
   }
 
   render(sourceEl, outW, outH, srcW, srcH, cfg, liveRollDeg = 0, forceUpload = false, smoothZoomRollDeg = null) {
@@ -375,6 +399,7 @@ export class WebGLLensRenderer {
       this._texW === srcW && this._texH === srcH;
 
     if (!canSkipUpload) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       try {
         if (this._texW === srcW && this._texH === srcH && this._texW > 0) {
           gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
@@ -390,6 +415,8 @@ export class WebGLLensRenderer {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceEl);
           this._texW = srcW;
           this._texH = srcH;
+          this._lastVideoEl = isVideo ? sourceEl : null;
+          this._lastVideoTime = curVidTime;
         } catch {
           return false;
         }

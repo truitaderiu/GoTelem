@@ -427,9 +427,8 @@ def _parse_gpsu(gpsu_str: str) -> datetime.datetime | None:
         hh = int(gpsu_str[6:8])
         mi = int(gpsu_str[8:10])
         sec_f = float(gpsu_str[10:])
-        sec = int(sec_f)
-        usec = int(round((sec_f - sec) * 1_000_000))
-        return datetime.datetime(year, mo, da, hh, mi, sec, usec, tzinfo=datetime.timezone.utc)
+        base = datetime.datetime(year, mo, da, hh, mi, 0, tzinfo=datetime.timezone.utc)
+        return base + datetime.timedelta(seconds=sec_f)
     except Exception:
         return None
 
@@ -751,26 +750,38 @@ def _decode_strm(
             streams_found.add("ISOE")
             vals = _decode_simple_values(typ, sz, rep, val_bytes)
             if isinstance(vals, list) and vals:
-                iso_points.append({"t": round(t0 + dur * 0.5, 4), "iso": int(round(sum(vals) / len(vals)))})
+                nums = [float(v[0] if isinstance(v, (tuple, list)) else v) for v in vals if not isinstance(v, (tuple, list)) or len(v) > 0]
+                if nums:
+                    iso_points.append({"t": round(t0 + dur * 0.5, 4), "iso": int(round(sum(nums) / len(nums)))})
 
         elif key == "SHUT":
             streams_found.add("SHUT")
             vals = _decode_simple_values(typ, sz, rep, val_bytes)
             if isinstance(vals, list) and vals:
-                shutter_points.append({"t": round(t0 + dur * 0.5, 4), "s": float(sum(vals) / len(vals))})
+                nums = [float(v[0] if isinstance(v, (tuple, list)) else v) for v in vals if not isinstance(v, (tuple, list)) or len(v) > 0]
+                if nums:
+                    shutter_points.append({"t": round(t0 + dur * 0.5, 4), "s": float(sum(nums) / len(nums))})
 
         elif key == "WBAL":
             streams_found.add("WBAL")
             vals = _decode_simple_values(typ, sz, rep, val_bytes)
             if isinstance(vals, list) and vals:
-                wbal_points.append({"t": round(t0 + dur * 0.5, 4), "k": int(round(sum(vals) / len(vals)))})
+                nums = [float(v[0] if isinstance(v, (tuple, list)) else v) for v in vals if not isinstance(v, (tuple, list)) or len(v) > 0]
+                if nums:
+                    wbal_points.append({"t": round(t0 + dur * 0.5, 4), "k": int(round(sum(nums) / len(nums)))})
 
         elif key == "WNDM":
             streams_found.add("WNDM")
             rows = _decode_simple_values(typ, sz, rep, val_bytes)
             if isinstance(rows, list) and rows:
-                avg_w = sum(r[1] for r in rows if isinstance(r, (tuple, list)) and len(r) >= 2) / len(rows)
-                wind_points.append({"t": round(t0 + dur * 0.5, 4), "level": round(avg_w, 1)})
+                valid_w = [
+                    float(r[1]) if (isinstance(r, (tuple, list)) and len(r) >= 2)
+                    else float(r)
+                    for r in rows
+                    if (isinstance(r, (tuple, list)) and len(r) >= 2) or isinstance(r, (int, float))
+                ]
+                if valid_w:
+                    wind_points.append({"t": round(t0 + dur * 0.5, 4), "level": round(sum(valid_w) / len(valid_w), 1)})
 
         elif key == "AALP":
             streams_found.add("AALP")

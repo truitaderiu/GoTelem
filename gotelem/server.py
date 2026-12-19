@@ -140,7 +140,16 @@ class GoTelemState:
         return []
 
     def save_patterns(self, patterns: list[dict[str, Any]]) -> None:
-        self.patterns_file.write_text(json.dumps(patterns, indent=2), encoding="utf-8")
+        tmp = self.patterns_file.with_name(f".patterns.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(patterns, indent=2), encoding="utf-8")
+            tmp.replace(self.patterns_file)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
 
 def _open_native_file_dialog() -> list[str]:
@@ -209,19 +218,29 @@ def make_handler(state: GoTelemState):
 
             if range_hdr:
                 m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
-                if m:
+                if m and (m.group(1) or m.group(2)):
                     if m.group(1):
                         start = int(m.group(1))
-                    if m.group(2):
-                        end = min(int(m.group(2)), size - 1)
-                    if start >= size:
+                        end = min(int(m.group(2)), size - 1) if m.group(2) else (size - 1)
+                    else:
+                        suffix = int(m.group(2))
+                        if suffix <= 0 or size == 0:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        start = max(0, size - suffix)
+                        end = size - 1
+                    if size == 0 or start >= size or start > end:
                         self.send_response(416)
                         self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     status = 206
 
-            chunk_len = end - start + 1
+            chunk_len = (end - start + 1) if size > 0 else 0
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
@@ -258,7 +277,7 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "3.1.3",
+                        "version": "3.1.4",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),
@@ -279,7 +298,7 @@ def make_handler(state: GoTelemState):
 
                 if path == "/api/probe":
                     vpath = qs.get("path", [""])[0]
-                    info = state.get_probe(vpath)
+                    info = dict(state.get_probe(vpath))
                     info["proxy"] = state.proxy_mgr.get_status(vpath)
                     self._send_json(info)
                     return
@@ -316,9 +335,14 @@ def make_handler(state: GoTelemState):
                     )
                     stem = Path(vpath).stem
                     content, mime, ext = export_telemetry_data(processed, fmt, title=stem)
+                    ascii_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem) or "track"
+                    utf8_name = urllib.parse.quote(f"{stem}.{ext}")
                     self.send_response(200)
                     self.send_header("Content-Type", mime)
-                    self.send_header("Content-Disposition", f'attachment; filename="{stem}.{ext}"')
+                    self.send_header(
+                        "Content-Disposition",
+                        f'attachment; filename="{ascii_stem}.{ext}"; filename*=UTF-8\'\'{utf8_name}',
+                    )
                     self.send_header("Content-Length", str(len(content)))
                     self.end_headers()
                     self.wfile.write(content)
@@ -364,6 +388,9 @@ def make_handler(state: GoTelemState):
                 if path.startswith("/api/exports/download/"):
                     fname = urllib.parse.unquote(path[len("/api/exports/download/"):])
                     target = (state.exports_dir / Path(fname).name).resolve()
+                    if not target.is_relative_to(state.exports_dir.resolve()):
+                        self.send_error(403, "Forbidden")
+                        return
                     mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
                     self._serve_file_range(target, mime)
                     return
@@ -382,7 +409,7 @@ def make_handler(state: GoTelemState):
                 # Static web studio files
                 rel = "index.html" if path in ("/", "") else path.lstrip("/")
                 target = (state.web_dir / rel).resolve()
-                if not str(target).startswith(str(state.web_dir.resolve())) or not target.exists() or not target.is_file():
+                if not target.is_relative_to(state.web_dir.resolve()) or not target.exists() or not target.is_file():
                     self.send_error(404, "Not found")
                     return
                 mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
@@ -434,7 +461,7 @@ def make_handler(state: GoTelemState):
                     data = self._read_json_body()
                     vpath = data["path"]
                     info = state.get_probe(vpath)
-                    st = state.proxy_mgr.start_proxy(vpath, info["duration_s"])
+                    st = state.proxy_mgr.start_proxy(vpath, info["duration_s"], audio_codec=info.get("audio_codec"))
                     self._send_json(st)
                     return
 
@@ -462,7 +489,10 @@ def make_handler(state: GoTelemState):
                 if path == "/api/export/frame":
                     jid = qs.get("job_id", [""])[0]
                     length = int(self.headers.get("Content-Length", "0"))
-                    frame_bytes = self.rfile.read(length)
+                    frame_bytes = self.rfile.read(length) if length > 0 else b""
+                    if len(frame_bytes) != length:
+                        self._send_error_json("Incomplete frame upload", status=400)
+                        return
                     res = state.export_mgr.push_frame(jid, frame_bytes)
                     self._send_json(res)
                     return
@@ -486,8 +516,9 @@ def make_handler(state: GoTelemState):
                         self._send_error_json("Need at least 2 parts to concat", status=400)
                         return
                     part_paths = [(state.exports_dir / fn).resolve() for fn in filenames]
+                    exports_root = state.exports_dir.resolve()
                     for pp in part_paths:
-                        if not str(pp).startswith(str(state.exports_dir.resolve())) or not pp.exists():
+                        if not pp.is_relative_to(exports_root) or not pp.exists():
                             self._send_error_json(f"Missing export part: {pp.name}", status=404)
                             return
                     ext = part_paths[0].suffix or ".mp4"
@@ -497,7 +528,7 @@ def make_handler(state: GoTelemState):
                     out_path = state.exports_dir / out_name
                     list_file = state.exports_dir / f".concat_{_t.time_ns()}.txt"
                     try:
-                        lines = [f"file '{str(pp).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for pp in part_paths]
+                        lines = [f"file '{pp.as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for pp in part_paths]
                         list_file.write_text("\n".join(lines), encoding="utf-8")
                         cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy"]
                         if ext.lower() == ".mp4":
@@ -505,6 +536,11 @@ def make_handler(state: GoTelemState):
                         cmd.append(str(out_path))
                         proc = subprocess.run(cmd, capture_output=True, text=True)
                         if proc.returncode != 0 or not out_path.exists():
+                            if out_path.exists():
+                                try:
+                                    out_path.unlink()
+                                except OSError:
+                                    pass
                             self._send_error_json(proc.stderr[-300:] or "FFmpeg concat failed", status=500)
                             return
                         for pp in part_paths:
@@ -528,6 +564,8 @@ def make_handler(state: GoTelemState):
                 if path == "/api/exports/open-folder":
                     if os.name == "nt":
                         os.startfile(str(state.exports_dir))
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", str(state.exports_dir)])
                     else:
                         subprocess.Popen(["xdg-open", str(state.exports_dir)])
                     self._send_json({"ok": True})
@@ -586,7 +624,7 @@ def make_handler(state: GoTelemState):
                         url,
                         data=payload,
                         headers={
-                            "User-Agent": "GoTelemStudio/2.4 (+https://github.com/truitaderiu/GoTelem)",
+                            "User-Agent": "GoTelemStudio/3.1.4 (+https://github.com/truitaderiu/GoTelem)",
                             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                         },
                     )
@@ -594,7 +632,16 @@ def make_handler(state: GoTelemState):
                         data = json.loads(resp.read().decode("utf-8"))
                     if isinstance(data.get("elements"), list):
                         out = {"elements": data["elements"], "source": url}
-                        cache_file.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+                        tmp_cache = cache_file.with_name(f".{cache_file.name}.{threading.get_ident()}.tmp")
+                        try:
+                            tmp_cache.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+                            tmp_cache.replace(cache_file)
+                        finally:
+                            if tmp_cache.exists():
+                                try:
+                                    tmp_cache.unlink()
+                                except OSError:
+                                    pass
                         self._send_json(out)
                         return
                 except Exception:
@@ -603,7 +650,8 @@ def make_handler(state: GoTelemState):
 
         def _serve_map_tile(self, style: str, z: int, x: int, y: int) -> None:
             tmpl = TILE_PROVIDERS.get(style)
-            if not tmpl or z > 19:
+            max_tile = 1 << z if 0 <= z <= 19 else 0
+            if not tmpl or z < 0 or z > 19 or x < 0 or y < 0 or x >= max_tile or y >= max_tile:
                 self.send_error(404)
                 return
             tile_file = state.tiles_dir / style / str(z) / str(x) / f"{y}.png"
@@ -611,13 +659,25 @@ def make_handler(state: GoTelemState):
                 url = tmpl.format(z=z, x=x, y=y)
                 req = urllib.request.Request(
                     url,
-                    headers={"User-Agent": "GoTelemStudio/1.0 (+https://localhost)"},
+                    headers={"User-Agent": "GoTelemStudio/3.1.4 (+https://github.com/truitaderiu/GoTelem)"},
                 )
                 try:
                     with urllib.request.urlopen(req, timeout=6) as resp:
                         tile_bytes = resp.read()
+                    if not tile_bytes:
+                        self.send_error(502, "Empty tile")
+                        return
                     tile_file.parent.mkdir(parents=True, exist_ok=True)
-                    tile_file.write_bytes(tile_bytes)
+                    tmp_tile = tile_file.with_name(f".{y}.{threading.get_ident()}.tmp")
+                    try:
+                        tmp_tile.write_bytes(tile_bytes)
+                        tmp_tile.replace(tile_file)
+                    finally:
+                        if tmp_tile.exists():
+                            try:
+                                tmp_tile.unlink()
+                            except OSError:
+                                pass
                 except Exception:
                     self.send_error(502, "Tile unavailable")
                     return
@@ -641,9 +701,12 @@ def run_server(root_dir: Path, host: str = "127.0.0.1", port: int = 8765) -> Non
     state = GoTelemState(root_dir)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     hw = detect_hardware_encoder()
+    display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
     print(f"=======================================================")
     print(f"  GoTelem Studio — Open Source GoPro Telemetry Suite")
-    print(f"  URL:     http://{host}:{port}")
+    print(f"  URL:     http://{display_host}:{port}")
+    if display_host != host:
+        print(f"  Bind:    {host}:{port}")
     print(f"  Folder:  {state.root_dir}")
     print(f"  Encoder: {hw['label']} ({hw['encoder']})")
     print(f"=======================================================")

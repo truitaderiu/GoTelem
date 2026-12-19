@@ -1,6 +1,6 @@
 // Multi-Channel Telemetry Timeline Canvas & Visual GPS Repair Diff Lab
 
-import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=312";
+import { UNIT_SYSTEMS, formatTimeMMSS, sampleTelemetryAt } from "./themes.js?v=314";
 
 // Offscreen static waveform layer cache: avoids redrawing thousands of curve points at 60fps
 let _tlBgCanvas = null;
@@ -298,13 +298,16 @@ export function hitTestTimelineTrim(canvas, state, clientX) {
     ? state.segments
     : [{ id: "seg_0", start: state.trimStart || 0, end: state.trimEnd || dur }];
 
-  // Prioritize active segment handles first (11px hit radius)
+  // Prioritize active segment handles first (11px hit radius); pick closer handle on narrow segments
   const ordered = [...segs].sort((a, b) => (b.id === state.activeSegmentId ? 1 : 0) - (a.id === state.activeSegmentId ? 1 : 0));
   for (const s of ordered) {
     const x0 = (s.start / dur) * w;
     const x1 = (s.end / dur) * w;
-    if (Math.abs(x - x0) <= 11) return { hit: "in", segId: s.id };
-    if (Math.abs(x - x1) <= 11) return { hit: "out", segId: s.id };
+    const d0 = Math.abs(x - x0);
+    const d1 = Math.abs(x - x1);
+    if (d0 <= 11 && d1 <= 11) return { hit: d0 <= d1 ? "in" : "out", segId: s.id };
+    if (d0 <= 11) return { hit: "in", segId: s.id };
+    if (d1 <= 11) return { hit: "out", segId: s.id };
   }
   const t = Math.max(0, Math.min(dur, (x / w) * dur));
   const inside = segs.find((s) => t >= s.start && t <= s.end);
@@ -321,6 +324,16 @@ export function formatHoverTooltip(telemetry, tSec, unitSystem) {
 }
 
 // ---- GPS Repair Lab: Raw vs Repaired Visual Diff Canvases ----
+
+function arrMinMax(arr) {
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  return [mn, mx];
+}
 
 export function renderGpsDiffLab(mapCanvas, altCanvas, telemetry) {
   if (!telemetry) return;
@@ -342,11 +355,12 @@ export function renderGpsDiffLab(mapCanvas, altCanvas, telemetry) {
     ctx.fillStyle = "#070a10";
     ctx.fillRect(0, 0, w, h);
 
-    // Compute bounds encompassing both raw (within reasonable cluster) and clean
+    // Compute bounds encompassing both raw (within reasonable cluster) and clean (loop-safe for 60k+ points)
     const lats = [...clean.map((p) => p.lat), ...raw.filter((p) => p.lat !== 0).map((p) => p.lat)];
     const lons = [...clean.map((p) => p.lon), ...raw.filter((p) => p.lon !== 0).map((p) => p.lon)];
-    const minLat = Math.min(...lats), maxLat = Math.max(...lats);
-    const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+    if (!lats.length || !lons.length) return;
+    const [minLat, maxLat] = arrMinMax(lats);
+    const [minLon, maxLon] = arrMinMax(lons);
     const cosLat = Math.cos(((minLat + maxLat) * 0.5 * Math.PI) / 180);
     const spanLon = Math.max(0.0004, (maxLon - minLon) * cosLat);
     const spanLat = Math.max(0.0004, maxLat - minLat);
@@ -418,8 +432,8 @@ export function renderGpsDiffLab(mapCanvas, altCanvas, telemetry) {
 
     const dur = telemetry.duration_s || 1;
     const allAlts = [...raw.map((p) => p.alt), ...clean.map((p) => p.alt)];
-    const minA = Math.min(...allAlts);
-    const maxA = Math.max(...allAlts);
+    if (!allAlts.length) return;
+    const [minA, maxA] = arrMinMax(allAlts);
     const span = Math.max(10, maxA - minA);
     const padL = 44, padR = 14, padT = 36, padB = 20;
     const gw = w - padL - padR;

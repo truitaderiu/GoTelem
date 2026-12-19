@@ -285,7 +285,7 @@ export function formatDistance(meters, unitSystem) {
 }
 
 export function formatTimeMMSS(sec, showMs = false) {
-  const s = Math.max(0, sec || 0);
+  const s = Number.isFinite(sec) ? Math.max(0, sec) : 0;
   const mm = Math.floor(s / 60);
   const ss = Math.floor(s % 60);
   const base = `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
@@ -407,8 +407,9 @@ export function sampleHorizonAt(telemetry, tSec) {
   return { roll, zoomRoll };
 }
 
-// O(1) prefix-max cache per (telemetry, field) — eliminates O(N) scans per widget per frame!
+// O(1) prefix-max & prefix-min/max caches per (telemetry, field) — eliminates O(N) scans per widget per frame!
 const _peakPrefixCache = new WeakMap();
+const _minMaxPrefixCache = new WeakMap();
 
 export function peakSoFar(telemetry, idx, field) {
   const pts = telemetry?.points;
@@ -431,6 +432,33 @@ export function peakSoFar(telemetry, idx, field) {
   }
   const end = Math.min(arr.length - 1, Math.max(0, idx | 0));
   return arr[end];
+}
+
+export function minMaxSoFar(telemetry, idx, field) {
+  const pts = telemetry?.points;
+  if (!pts || !pts.length) return { min: 0, max: 0 };
+  let fieldMap = _minMaxPrefixCache.get(telemetry);
+  if (!fieldMap) {
+    fieldMap = new Map();
+    _minMaxPrefixCache.set(telemetry, fieldMap);
+  }
+  let entry = fieldMap.get(field);
+  if (!entry || entry.minArr.length !== pts.length) {
+    const minArr = new Float32Array(pts.length);
+    const maxArr = new Float32Array(pts.length);
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const v = Number(pts[i][field]) || 0;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+      minArr[i] = mn;
+      maxArr[i] = mx;
+    }
+    entry = { minArr, maxArr };
+    fieldMap.set(field, entry);
+  }
+  const end = Math.min(entry.minArr.length - 1, Math.max(0, idx | 0));
+  return { min: entry.minArr[end], max: entry.maxArr[end] };
 }
 
 // ---- Shared Canvas2D Primitives ----

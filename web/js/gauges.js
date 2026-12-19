@@ -10,12 +10,13 @@ import {
   speedColor,
   sampleTelemetryAt,
   peakSoFar,
+  minMaxSoFar,
   drawWidgetPlate,
   drawHaloText,
   fitFontSize,
   roundedOrChamferPath,
-} from "./themes.js?v=312";
-import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=312";
+} from "./themes.js?v=314";
+import { PISTE_DIFFICULTY, samplePisteAt } from "./ski-pistes.js?v=314";
 
 const logoBitmapCache = new Map();
 function getCustomLogoImage(dataUrl) {
@@ -97,9 +98,12 @@ export async function prewarmMapTiles(widgets, telemetry) {
   for (const w of mapWidgets) {
     const style = w.props?.mapStyle || "dark";
     const { z, minTx, maxTx, minTy, maxTy } = computeTileBounds(bounds, 360, 360);
+    const maxTile = 1 << z;
     for (let tx = minTx; tx <= maxTx; tx++) {
+      const wx = ((tx % maxTile) + maxTile) % maxTile;
       for (let ty = minTy; ty <= maxTy; ty++) {
-        const key = `${directTileMode ? "d" : "p"}/${style}/${z}/${tx}/${ty}`;
+        if (ty < 0 || ty >= maxTile) continue;
+        const key = `${directTileMode ? "d" : "p"}/${style}/${z}/${wx}/${ty}`;
         if (tileImageCache.get(key)?.loaded) continue;
         promises.push(
           new Promise((resolve) => {
@@ -110,7 +114,7 @@ export async function prewarmMapTiles(widgets, telemetry) {
             const done = () => resolve();
             img.onload = () => { rec.loaded = true; tileLoadVersion++; done(); };
             img.onerror = () => { rec.failed = true; done(); };
-            img.src = getTileUrl(style, z, tx, ty);
+            img.src = getTileUrl(style, z, wx, ty);
             setTimeout(done, 2500);
           })
         );
@@ -122,8 +126,9 @@ export async function prewarmMapTiles(widgets, telemetry) {
 
 function latLonToTileFloat(lat, lon, z) {
   const n = 1 << z;
-  const latRad = (lat * Math.PI) / 180;
-  const x = ((lon + 180) / 360) * n;
+  const clampedLat = Math.max(-85.0511, Math.min(85.0511, Number(lat) || 0));
+  const latRad = (clampedLat * Math.PI) / 180;
+  const x = (((Number(lon) || 0) + 180) / 360) * n;
   const y = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n;
   return { x, y };
 }
@@ -262,9 +267,12 @@ export function renderHudFrame(ctx, canvasW, canvasH, state, videoTimeSec) {
   }
 }
 
-function clipInsidePlate(ctx, w, h, theme) {
+function clipInsidePlate(ctx, w, h, theme, opts = null) {
   const sc = Math.min(w, h) / 200;
-  roundedOrChamferPath(ctx, 0, 0, w, h, theme.radius * Math.max(0.45, Math.min(1.5, sc)), theme.chamfer * Math.max(0.45, Math.min(1.5, sc)));
+  const hasCustomR = opts && opts.borderRadius !== undefined && opts.borderRadius !== null;
+  const radius = hasCustomR ? Number(opts.borderRadius) : theme.radius * Math.max(0.45, Math.min(1.5, sc));
+  const chamfer = hasCustomR ? 0 : theme.chamfer * Math.max(0.45, Math.min(1.5, sc));
+  roundedOrChamferPath(ctx, 0, 0, w, h, radius, chamfer);
   ctx.clip();
 }
 
@@ -278,7 +286,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const dim = Math.min(w, h);
     const sc = dim / 200;
@@ -413,7 +421,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const padX = Math.max(8, Math.min(16, w * 0.04));
     const padY = Math.max(5, h * 0.1);
@@ -482,7 +490,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, Math.min(w, h) * 0.08);
     const spd = smp.speed_kmh * units.speedFactor;
@@ -581,7 +589,7 @@ const RENDERERS = {
       ctx.clip();
     } else {
       drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
-      clipInsidePlate(ctx, w, h, theme);
+      clipInsidePlate(ctx, w, h, theme, props);
     }
 
     if (!bounds || !pts.length) {
@@ -750,7 +758,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
     const pts = telemetry.points;
     if (!pts.length) { ctx.restore(); return; }
 
@@ -794,10 +802,11 @@ const RENDERERS = {
       }
     }
 
+    const denom = Math.max(1, pts.length - 1);
     ctx.beginPath();
     ctx.moveTo(padX, hdrH + gh);
     for (let i = 0; i < pts.length; i += step) {
-      const px = padX + (i / (pts.length - 1)) * gw;
+      const px = padX + (i / denom) * gw;
       const py = hdrH + gh - ((pts[i].alt - minA) / spanA) * gh;
       ctx.lineTo(px, py);
     }
@@ -811,9 +820,9 @@ const RENDERERS = {
     ctx.fill();
 
     for (let i = step; i < pts.length; i += step) {
-      const x0 = padX + ((i - step) / (pts.length - 1)) * gw;
+      const x0 = padX + ((i - step) / denom) * gw;
       const y0 = hdrH + gh - ((pts[i - step].alt - minA) / spanA) * gh;
-      const x1 = padX + (i / (pts.length - 1)) * gw;
+      const x1 = padX + (i / denom) * gw;
       const y1 = hdrH + gh - ((pts[i].alt - minA) / spanA) * gh;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
@@ -854,7 +863,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const refBase = props.reference === "agl" ? (telemetry.points?.[0]?.alt ?? 0) : 0;
     const alt = (smp.alt - refBase) * units.altFactor;
@@ -984,7 +993,7 @@ const RENDERERS = {
     const { smp, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const isMh = props.unitMode === "mh";
     const vsi = isMh ? smp.vspeed * 3600 * (units.altFactor) : smp.vspeed * units.vspeedFactor;
@@ -1048,7 +1057,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, unitSystem, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const startAlt = telemetry.points?.[0]?.alt ?? smp.alt;
     const netAlt = (smp.alt - startAlt) * units.altFactor;
@@ -1097,7 +1106,7 @@ const RENDERERS = {
     const { smp, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const hdg = ((smp.heading % 360) + 360) % 360;
     const fov = props.fovDegrees || 120;
@@ -1162,7 +1171,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const dim = Math.min(w, h);
     const sc = dim / 200;
@@ -1245,7 +1254,7 @@ const RENDERERS = {
     const { smp, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, w * 0.05);
     const maxG = props.maxG || 2.0;
@@ -1299,7 +1308,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const dim = Math.min(w, h);
     const sc = dim / 200;
@@ -1372,13 +1381,9 @@ const RENDERERS = {
     });
 
     if (props.showPeakAngles !== false && dim >= 110) {
-      const pts = telemetry.points;
-      let maxL = 0, maxR = 0;
-      for (let i = 0; i <= Math.min(pts.length - 1, smp.index); i++) {
-        const v = pts[i].roll - zeroOff;
-        if (v < -maxL) maxL = -v;
-        if (v > maxR) maxR = v;
-      }
+      const mm = minMaxSoFar(telemetry, smp.index, "roll");
+      const maxL = Math.max(0, -(mm.min - zeroOff));
+      const maxR = Math.max(0, mm.max - zeroOff);
       const pf = fitFontSize(ctx, `L${Math.round(maxL)}°`, w * 0.25, 9.5 * sc, 7, "700", theme.fontMono);
       drawHaloText(ctx, `L${Math.round(maxL)}°`, 8, h * 0.88, { color: theme.muted, font: `700 ${pf}px ${theme.fontMono}`, baseline: "middle", halo });
       drawHaloText(ctx, `R${Math.round(maxR)}°`, w - 8, h * 0.88, { color: theme.muted, font: `700 ${pf}px ${theme.fontMono}`, align: "right", baseline: "middle", halo });
@@ -1391,7 +1396,7 @@ const RENDERERS = {
     const { smp, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, Math.min(w, h) * 0.08);
     const slope = smp.slope;
@@ -1471,7 +1476,7 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
     const pts = telemetry.points;
     if (!pts.length) { ctx.restore(); return; }
 
@@ -1482,7 +1487,11 @@ const RENDERERS = {
     const gh = Math.max(12, h - hdrH - 8);
     const tEnd = smp.t;
     const tStart = tEnd - winSec;
-    const windowPts = pts.filter((p) => p.t >= tStart && p.t <= tEnd);
+    let firstIdx = Math.min(pts.length - 1, Math.max(0, smp.index | 0));
+    while (firstIdx > 0 && pts[firstIdx - 1].t >= tStart) firstIdx--;
+    let lastIdx = Math.min(pts.length - 1, Math.max(0, smp.index | 0));
+    while (lastIdx + 1 < pts.length && pts[lastIdx + 1].t <= tEnd) lastIdx++;
+    const windowPts = pts.slice(firstIdx, lastIdx + 1).filter((p) => p.t >= tStart && p.t <= tEnd);
 
     const extract = (ch, p) => {
       if (ch === "alt") {
@@ -1551,7 +1560,7 @@ const RENDERERS = {
       accent: activeJump ? "#ffcc00" : recentJump ? theme.danger : theme.accent,
     }, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, w * 0.05);
     let topStr, botStr, topCol;
@@ -1612,7 +1621,7 @@ const RENDERERS = {
     ctx.globalAlpha *= alpha;
     ctx.translate(slideX, 0);
     drawWidgetPlate(ctx, w, h, theme, { ...props, accent: info.col }, snowBoost);
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
     const pad = Math.max(8, w * 0.05);
     const tf = fitFontSize(ctx, `${info.icon} ${info.title}`, w - pad * 2, h * 0.24, 7.5, "800", theme.fontUi);
     const vf = fitFontSize(ctx, info.val, w - pad * 2, h * 0.42, 10, "800", theme.fontMono);
@@ -1626,9 +1635,11 @@ const RENDERERS = {
     const { smp, telemetry, theme, units, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
-    const shutterStr = smp.shutter > 0 ? `1/${Math.round(1 / smp.shutter)}` : "--";
+    const shutterStr = smp.shutter > 0
+      ? (smp.shutter >= 0.5 ? `${smp.shutter.toFixed(1)}s` : `1/${Math.max(1, Math.round(1 / smp.shutter))}`)
+      : "--";
     const segments = [];
     if (props.showModel !== false) segments.push({ type: "text", text: telemetry.camera_model || "GOPRO" });
     if (props.showIso !== false) segments.push({ type: "text", text: `ISO ${smp.iso || "--"}` });
@@ -1693,7 +1704,7 @@ const RENDERERS = {
     const { t, telemetry, theme, props, halo, snowBoost, lang, pistesLoading } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, Math.min(16, w * 0.045));
     const manual = (props.manualName || "").trim();
@@ -1768,7 +1779,7 @@ const RENDERERS = {
     const { smp, videoTime, trimStart, trimEnd, segments, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const padL = Math.max(12, w * 0.065);
     const padR = Math.max(10, w * 0.055);
@@ -1868,7 +1879,7 @@ const RENDERERS = {
     const { smp, videoTime, trimStart, theme, units, unitSystem, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const badgeW = Math.min(w * 0.26, Math.max(70, h * 3.2));
     const slant = Math.min(14, h * 0.22);
@@ -1915,7 +1926,7 @@ const RENDERERS = {
     const { smp, theme, props, halo, snowBoost } = rc;
     drawWidgetPlate(ctx, w, h, theme, props, snowBoost);
     ctx.save();
-    clipInsidePlate(ctx, w, h, theme);
+    clipInsidePlate(ctx, w, h, theme, props);
 
     const pad = Math.max(8, w * 0.05);
     const logoImg = getCustomLogoImage(props.logoDataUrl);
@@ -1930,8 +1941,8 @@ const RENDERERS = {
     const availW = Math.max(24, w - leftOff - pad);
     const ax = align === "center" ? w * 0.5 : align === "right" ? w - pad : leftOff;
     const titleStr = props.title || "BOÍ TAÜLL";
-    const subStr = props.showLiveCoords !== false && smp.lat
-      ? `${smp.lat.toFixed(4)}° N, ${smp.lon.toFixed(4)}° E`
+    const subStr = props.showLiveCoords !== false && (smp.lat || smp.lon)
+      ? `${Math.abs(smp.lat).toFixed(4)}° ${smp.lat >= 0 ? "N" : "S"}, ${Math.abs(smp.lon).toFixed(4)}° ${smp.lon >= 0 ? "E" : "W"}`
       : (props.subtitle || "GOPRO HERO 11");
 
     const tf = fitFontSize(ctx, titleStr, availW, h * 0.34, 9.5, "800", theme.fontDisplay);

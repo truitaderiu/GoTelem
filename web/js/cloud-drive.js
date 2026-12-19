@@ -160,11 +160,32 @@ function ensureTokenClient() {
   return tokenClient;
 }
 
+function isRawLoopbackIp() {
+  const h = window.location.hostname;
+  return h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+function getLocalhostSwitchUrl() {
+  const portPart = window.location.port ? `:${window.location.port}` : "";
+  return `${window.location.protocol}//localhost${portPart}${window.location.pathname}${window.location.search}${window.location.hash}`;
+}
+
 function startGoogleSignIn(options = {}) {
   if (window.location.protocol === "file:") {
     cloudState.status = "error";
     cloudState.errorMessage =
-      "Google no permet iniciar sessió obrint l'HTML amb file://. Obre GoTelem des de GitHub Pages o http://127.0.0.1:8765.";
+      "Google no permet iniciar sessió obrint l'HTML amb file://. Obre GoTelem des de GitHub Pages o http://localhost:8765.";
+    renderCloudUI();
+    openCloudPopover();
+    return;
+  }
+
+  if (isRawLoopbackIp()) {
+    const localUrl = getLocalhostSwitchUrl();
+    cloudState.status = "error";
+    cloudState.errorMessage =
+      `Google OAuth rebutja la IP ${window.location.hostname} (Error 400: origin_mismatch). Canvia a ${localUrl} per connectar Google Drive.`;
+    appBridge?.showToast?.(`Google OAuth requereix localhost (no 127.0.0.1). Clica «Canviar a localhost» al menú de Drive.`);
     renderCloudUI();
     openCloudPopover();
     return;
@@ -690,30 +711,36 @@ async function resolveConflict(choice) {
   closeConflictModal();
   if (!payload) return;
 
-  if (choice === "cloud") {
-    await appBridge.applyCloudSnapshot(payload.cloudData, "replace");
-    cloudState.fileId = payload.remoteFile.id;
-    cloudState.lastCloudModifiedTime = payload.remoteFile.modifiedTime;
-    cloudState.lastSyncedAt = new Date().toISOString();
-    cloudState.localDirtySinceSync = false;
-    cloudState.status = "synced";
-    saveStoredAuth();
-    appBridge.showToast?.("☁️ Versió del Drive aplicada");
+  try {
+    if (choice === "cloud") {
+      await appBridge.applyCloudSnapshot(payload.cloudData, "replace");
+      cloudState.fileId = payload.remoteFile.id;
+      cloudState.lastCloudModifiedTime = payload.remoteFile.modifiedTime;
+      cloudState.lastSyncedAt = new Date().toISOString();
+      cloudState.localDirtySinceSync = false;
+      cloudState.status = "synced";
+      saveStoredAuth();
+      appBridge.showToast?.("☁️ Versió del Drive aplicada");
+      renderCloudUI();
+      return;
+    }
+
+    if (choice === "local") {
+      cloudState.fileId = payload.remoteFile.id;
+      await pushLocalToCloudNow(true);
+      return;
+    }
+
+    if (choice === "merge") {
+      cloudState.fileId = payload.remoteFile.id;
+      await appBridge.applyCloudSnapshot(payload.cloudData, "merge");
+      await pushLocalToCloudNow(true);
+      appBridge.showToast?.("☁️ Plantilles combinades i sincronitzades!");
+    }
+  } catch (err) {
+    cloudState.status = err?.code === "TOKEN_EXPIRED" ? "expired" : "error";
+    cloudState.errorMessage = translateDriveError(err);
     renderCloudUI();
-    return;
-  }
-
-  if (choice === "local") {
-    cloudState.fileId = payload.remoteFile.id;
-    await pushLocalToCloudNow(true);
-    return;
-  }
-
-  if (choice === "merge") {
-    cloudState.fileId = payload.remoteFile.id;
-    await appBridge.applyCloudSnapshot(payload.cloudData, "merge");
-    await pushLocalToCloudNow(true);
-    appBridge.showToast?.("☁️ Plantilles combinades i sincronitzades!");
   }
 }
 
@@ -775,7 +802,10 @@ function renderCloudUI() {
 
   const isFileProtocol = window.location.protocol === "file:";
   const fileWarnHtml = isFileProtocol
-    ? `<div class="cloud-alert warn"><strong>⚠️ Obert amb <code>file://</code></strong><br/>Inicia GoTelem des de GitHub Pages o <code>http://127.0.0.1:8765</code> per connectar Google Drive.</div>`
+    ? `<div class="cloud-alert warn"><strong>⚠️ Obert amb <code>file://</code></strong><br/>Inicia GoTelem des de GitHub Pages o <code>http://localhost:8765</code> per connectar Google Drive.</div>`
+    : "";
+  const loopbackWarnHtml = isRawLoopbackIp()
+    ? `<div class="cloud-alert warn"><strong>⚠️ Obert amb IP <code>${escapeHtml(window.location.hostname)}</code></strong><br/>Google OAuth bloqueja <code>127.0.0.1</code> (<code>Error 400: origin_mismatch</code>). Obre GoTelem a <code>localhost</code> perquè funcioni.<div style="margin-top:6px;"><button type="button" class="btn btn-primary btn-sm" id="btnSwitchToLocalhost" style="width:100%;">🔀 Canviar a ${escapeHtml(getLocalhostSwitchUrl())}</button></div></div>`
     : "";
   const errorHtml = cloudState.errorMessage
     ? `<div class="cloud-alert error">${escapeHtml(cloudState.errorMessage)}</div>`
@@ -848,6 +878,7 @@ function renderCloudUI() {
     const emailTxt = cloudState.user?.email || "el teu compte de Google";
     body.innerHTML = `
       ${fileWarnHtml}
+      ${loopbackWarnHtml}
       ${errorHtml}
       <p class="cloud-desc">
         La sessió temporal amb <strong>${escapeHtml(emailTxt)}</strong> ha finalitzat per seguretat.
@@ -862,6 +893,7 @@ function renderCloudUI() {
         <button class="cloud-text-btn danger" id="btnCloudForgetDevice">Desvincular aquest dispositiu</button>
       </div>
     `;
+    body.querySelector("#btnSwitchToLocalhost")?.addEventListener("click", () => { window.location.href = getLocalhostSwitchUrl(); });
     body.querySelector("#btnCloudFastReconnect")?.addEventListener("click", () => startGoogleSignIn({ fastReconnect: true }));
     body.querySelector("#btnCloudSwitchAccount")?.addEventListener("click", () => startGoogleSignIn({ fastReconnect: false }));
     body.querySelector("#btnCloudForgetDevice")?.addEventListener("click", () => disconnectGoogleDrive(false));
@@ -872,6 +904,7 @@ function renderCloudUI() {
   const customCid = (() => { try { return localStorage.getItem(CUSTOM_CLIENT_ID_KEY) || ""; } catch { return ""; } })();
   body.innerHTML = `
     ${fileWarnHtml}
+    ${loopbackWarnHtml}
     ${errorHtml}
     <p class="cloud-desc">
       Opcional: connecta el teu <strong>Google Drive</strong> personal per sincronitzar automàticament les teves <b>plantilles custom</b>, tema personalitzat, posicions de widgets i preferències entre ordinadors (PC ↔ Mac).
@@ -899,6 +932,9 @@ function renderCloudUI() {
     </details>
   `;
 
+  body.querySelector("#btnSwitchToLocalhost")?.addEventListener("click", () => {
+    window.location.href = getLocalhostSwitchUrl();
+  });
   body.querySelector("#btnCloudSignIn")?.addEventListener("click", () => {
     startGoogleSignIn({ forceConsent: cloudState.needsScopeConsent });
   });

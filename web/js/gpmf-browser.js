@@ -18,6 +18,27 @@ function bearingDeg(lat1, lon1, lat2, lon2) {
   return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
 
+function arrMin(arr) {
+  let mn = Infinity;
+  for (let i = 0; i < arr.length; i++) if (arr[i] < mn) mn = arr[i];
+  return mn;
+}
+
+function arrMax(arr) {
+  let mx = -Infinity;
+  for (let i = 0; i < arr.length; i++) if (arr[i] > mx) mx = arr[i];
+  return mx;
+}
+
+function escapeXml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 function movingAvg(arr, win) {
   const n = arr.length;
   if (win <= 1 || n < 3) return arr.slice();
@@ -139,10 +160,11 @@ export async function extractGpmfFromBrowserFile(file) {
   if (!gpmdTrack) throw new Error("Aquest MP4 no conté pista de telemetria GoPro (gpmd)");
 
   const sampleTimes = [];
+  const ts = gpmdTrack.timescale || 1000;
   let ticks = 0;
   for (const [sc, sd] of gpmdTrack.stts) {
     for (let i = 0; i < sc; i++) {
-      sampleTimes.push([ticks / gpmdTrack.timescale, sd / gpmdTrack.timescale]);
+      sampleTimes.push([ticks / ts, sd / ts]);
       ticks += sd;
     }
   }
@@ -203,6 +225,7 @@ function readNumArray(dv, typ, s, e) {
     else if (typ === "s") out.push(dv.getInt16(o));
     else if (typ === "S") out.push(dv.getUint16(o));
     else if (typ === "f") out.push(dv.getFloat32(o));
+    else if (typ === "d") out.push(dv.getFloat64(o));
     else if (typ === "B") out.push(dv.getUint8(o));
     else if (typ === "b") out.push(dv.getInt8(o));
   }
@@ -373,7 +396,6 @@ export function processTelemetryBrowser(raw, filters = {}) {
   for (let i = 1; i < n; i++) {
     const d = haversineM(rawGps[i - 1].lat, rawGps[i - 1].lon, rawGps[i].lat, rawGps[i].lon);
     if (d > rawMaxJump) rawMaxJump = d;
-    if (d > maxJump) jumpCnt++;
   }
 
   let lastGood = -1;
@@ -520,17 +542,44 @@ export function processTelemetryBrowser(raw, filters = {}) {
   const repCnt = points.filter((p) => p.repaired).length;
   const dops = rawGps.map((p) => p.dop);
   const topScene = raw.scene?.[0]?.label || null;
+  const glitchZones = [];
+  let gzStart = null;
+  for (let i = 0; i < points.length; i++) {
+    if (points[i].repaired) {
+      if (gzStart === null) gzStart = points[i].t;
+    } else if (gzStart !== null) {
+      const gzEnd = points[i - 1].t;
+      if (gzEnd - gzStart >= 0.15) glitchZones.push({ t_start: +gzStart.toFixed(2), t_end: +gzEnd.toFixed(2) });
+      gzStart = null;
+    }
+  }
+  if (gzStart !== null && points.length) {
+    const gzEnd = points[points.length - 1].t;
+    if (gzEnd - gzStart >= 0.15) glitchZones.push({ t_start: +gzStart.toFixed(2), t_end: +gzEnd.toFixed(2) });
+  }
+
+  let maxSpd = 0, sumSpd = 0, maxAlt = -Infinity, minAlt = Infinity, maxGVal = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.speed_kmh > maxSpd) maxSpd = p.speed_kmh;
+    sumSpd += p.speed_kmh;
+    if (p.alt > maxAlt) maxAlt = p.alt;
+    if (p.alt < minAlt) minAlt = p.alt;
+    if (p.g_total > maxGVal) maxGVal = p.g_total;
+  }
+  let maxAir = 0;
+  for (let i = 0; i < jumps.length; i++) if (jumps[i].airtime_s > maxAir) maxAir = jumps[i].airtime_s;
   const stats = {
-    max_speed_kmh: points.length ? +Math.max(...points.map((p) => p.speed_kmh)).toFixed(1) : 0,
-    avg_speed_kmh: points.length ? +(points.reduce((s, p) => s + p.speed_kmh, 0) / points.length).toFixed(1) : 0,
-    max_alt_m: points.length ? +Math.max(...points.map((p) => p.alt)).toFixed(1) : 0,
-    min_alt_m: points.length ? +Math.min(...points.map((p) => p.alt)).toFixed(1) : 0,
+    max_speed_kmh: points.length ? +maxSpd.toFixed(1) : 0,
+    avg_speed_kmh: points.length ? +(sumSpd / points.length).toFixed(1) : 0,
+    max_alt_m: points.length ? +maxAlt.toFixed(1) : 0,
+    min_alt_m: points.length ? +minAlt.toFixed(1) : 0,
     alt_drop_m: +loss.toFixed(1),
     alt_gain_m: +gain.toFixed(1),
     total_dist_m: dist.length ? +dist[dist.length - 1].toFixed(1) : 0,
-    max_g: points.length ? +Math.max(...points.map((p) => p.g_total)).toFixed(2) : 0,
+    max_g: points.length ? +maxGVal.toFixed(2) : 0,
     jump_count: jumps.length,
-    max_airtime_s: jumps.length ? Math.max(...jumps.map((j) => j.airtime_s)) : 0,
+    max_airtime_s: maxAir,
   };
 
   // High-rate (60 Hz) Quik-grade Horizon Lock track:
@@ -604,12 +653,12 @@ export function processTelemetryBrowser(raw, filters = {}) {
       jump_spike_count: jumpCnt,
       raw_max_jump_m: +rawMaxJump.toFixed(1),
       alt_spike_count: altSpike,
-      dop_min: dops.length ? +Math.min(...dops).toFixed(2) : null,
-      dop_max: dops.length ? +Math.max(...dops).toFixed(2) : null,
+      dop_min: dops.length ? +arrMin(dops).toFixed(2) : null,
+      dop_max: dops.length ? +arrMax(dops).toFixed(2) : null,
     },
     stats,
-    highlights: { events, jumps, glitch_zones: [] },
-    bounds: points.length ? { min_lat: Math.min(...smLat), max_lat: Math.max(...smLat), min_lon: Math.min(...smLon), max_lon: Math.max(...smLon) } : null,
+    highlights: { events, jumps, glitch_zones: glitchZones },
+    bounds: points.length ? { min_lat: arrMin(smLat), max_lat: arrMax(smLat), min_lon: arrMin(smLon), max_lon: arrMax(smLon) } : null,
     raw_track: rawGps.filter((_, i) => i % Math.max(1, Math.floor(n / 350)) === 0).map((p, idx) => ({ t: p.t, lat: p.lat, lon: p.lon, alt: p.alt, ok: validMask[idx * Math.max(1, Math.floor(n / 350))] ?? true })),
     horizon,
     points,
@@ -626,10 +675,11 @@ export function buildDataExportBlob(telemetry, fmt, title = "gotelem_track") {
     return { blob: new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" }), ext: "csv" };
   }
   if (fmt === "gpx") {
+    const safeTitle = escapeXml(title);
     const body = pts.filter((p) => p.lat || p.lon).map((p) =>
       `    <trkpt lat="${p.lat.toFixed(7)}" lon="${p.lon.toFixed(7)}"><ele>${p.alt.toFixed(2)}</ele>${p.utc ? `<time>${p.utc}</time>` : ""}</trkpt>`
     ).join("\n");
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="GoTelem Open Source" xmlns="http://www.topografix.com/GPX/1/1">\n  <trk><name>${title}</name><trkseg>\n${body}\n  </trkseg></trk>\n</gpx>`;
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="GoTelem Open Source" xmlns="http://www.topografix.com/GPX/1/1">\n  <trk><name>${safeTitle}</name><trkseg>\n${body}\n  </trkseg></trk>\n</gpx>`;
     return { blob: new Blob([xml], { type: "application/gpx+xml" }), ext: "gpx" };
   }
   if (fmt === "geojson") {
@@ -637,8 +687,9 @@ export function buildDataExportBlob(telemetry, fmt, title = "gotelem_track") {
     return { blob: new Blob([JSON.stringify(fc, null, 2)], { type: "application/geo+json" }), ext: "geojson" };
   }
   if (fmt === "kml") {
+    const safeTitle = escapeXml(title);
     const coords = pts.map((p) => `${p.lon.toFixed(7)},${p.lat.toFixed(7)},${p.alt.toFixed(2)}`).join("\n");
-    const kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${title}</name><Placemark><name>${title}</name><LineString><altitudeMode>absolute</altitudeMode><coordinates>\n${coords}\n</coordinates></LineString></Placemark></Document></kml>`;
+    const kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${safeTitle}</name><Placemark><name>${safeTitle}</name><LineString><altitudeMode>absolute</altitudeMode><coordinates>\n${coords}\n</coordinates></LineString></Placemark></Document></kml>`;
     return { blob: new Blob([kml], { type: "application/vnd.google-earth.kml+xml" }), ext: "kml" };
   }
   // mgjson

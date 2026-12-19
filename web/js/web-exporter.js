@@ -1,13 +1,13 @@
-// Pro-Grade Browser WebCodecs GPU MP4 Exporter (v2.2 — Single-Pass WebGL2 GPU Composite)
-// - Zero-copy GPU pipeline: VideoDecoder -> WebGL2 (Digital Lens + u_hudTex) -> VideoFrame -> VideoEncoder -> MP4
+// Pro-Grade Browser WebCodecs GPU MP4 Exporter (v2.3 — Constant QP / VBR + Single-Pass WebGL2 GPU Composite)
+// - Zero-copy GPU pipeline: VideoDecoder -> WebGL2 (Digital Lens + Dither + u_hudTex) -> VideoFrame -> VideoEncoder -> MP4
 // - Decouples Canvas2D HUD rate (15-20 Hz at max 1920px) from 60fps 4K video (~16x less CPU work!)
 // - Real .MP4 FastStart (H.264 / HEVC ISO-BMFF) with bit-exact GoPro AAC audio copy
 // - NEVER plays the visible stage <video>
 
-import { Mp4Muxer } from "./mp4-muxer.js?v=312";
-import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=312";
-import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=312";
-import { sampleHorizonAt } from "./themes.js?v=312";
+import { Mp4Muxer } from "./mp4-muxer.js?v=314";
+import { WebGLLensRenderer, ASPECT_RATIOS } from "./lens-webgl.js?v=314";
+import { renderHudFrame, prewarmMapTiles } from "./gauges.js?v=314";
+import { sampleHorizonAt } from "./themes.js?v=314";
 
 // ---- Exact Output Dimensions Calculator (matches Python backend compute_output_dimensions) ----
 export function computeWebExportDimensions(srcW, srcH, resolution = "1080p", aspect = "original") {
@@ -170,13 +170,11 @@ function expandSamples(tbl, timescale) {
 
   const samples = new Array(n);
   let sIdx = 0;
+  let stscIdx = 0;
   for (let cIdx = 0; cIdx < stco.length && sIdx < n; cIdx++) {
     const cNum = cIdx + 1;
-    let spc = stsc[0][1];
-    for (const [firstChunk, count] of stsc) {
-      if (firstChunk <= cNum) spc = count;
-      else break;
-    }
+    while (stscIdx + 1 < stsc.length && stsc[stscIdx + 1][0] <= cNum) stscIdx++;
+    const spc = stsc[stscIdx][1];
     let off = stco[cIdx];
     for (let k = 0; k < spc && sIdx < n; k++) {
       const sz = stsz[sIdx];
@@ -288,7 +286,11 @@ export async function demuxMp4MediaTracks(file) {
 
 async function extractAudioSegment(file, audioTrack, tStart, tEnd) {
   if (!file || !audioTrack?.samples?.length) return null;
-  const seg = audioTrack.samples.filter((s) => s.dtsSec >= tStart - 0.025 && s.dtsSec < tEnd);
+  // Midpoint selection [tStart, tEnd) prevents +21..42ms cumulative audio drift across multi-segment cuts
+  const seg = audioTrack.samples.filter((s) => {
+    const mid = s.dtsSec + s.durSec * 0.5;
+    return mid >= tStart && mid < tEnd;
+  });
   if (!seg.length) return null;
 
   const out = [];
@@ -334,19 +336,34 @@ async function selectDecoderConfig(videoTrack) {
   return null;
 }
 
-// Calibrated perceptual VBR bitrate target: crisp sky & snow in 1-pass hardware WebCodecs!
-// Sublinear area^0.72 scaling keeps 1080p/1440p sharp instead of starving them at 18 Mbps.
-// 4K60 Ultra ~80 Mbps, High ~50 Mbps | 1080p60 Ultra ~30 Mbps, High ~18 Mbps, Medium ~11 Mbps
+// Calibrated perceptual VBR bitrate target (also used as fallback if GPU rejects quantizer mode):
+// Sublinear area^0.58 scaling gives 1080p60 Ultra ~44 Mbps headroom for smooth skies + detailed snow,
+// while capping 4K60 Ultra at 90 Mbps so files stay practical.
+// 4K60 Ultra ~90 Mbps, High ~59 Mbps | 1080p60 Ultra ~44 Mbps, High ~26 Mbps, Medium ~15 Mbps
 export function computeTargetBitrateBps(w, h, fps, quality = "high") {
   const areaRatio = Math.max(0.11, (w * h) / (3840 * 2160));
-  const perceptualScale = Math.pow(areaRatio, 0.72);
-  const fpsScale = fps >= 50 ? 1.38 : 1.0;
-  const base4k30 = quality === "ultra" ? 58_000_000 : quality === "high" ? 36_000_000 : 22_000_000;
-  return Math.max(6_000_000, Math.min(85_000_000, Math.round(base4k30 * perceptualScale * fpsScale)));
+  const perceptualScale = Math.pow(areaRatio, 0.58);
+  const fpsScale = Math.pow(Math.max(24, Number(fps) || 30) / 30, 0.48);
+  const base4k30 = quality === "ultra" ? 70_000_000 : quality === "high" ? 42_000_000 : 24_000_000;
+  return Math.max(8_000_000, Math.min(90_000_000, Math.round(base4k30 * perceptualScale * fpsScale)));
 }
 
-// ---- Probe Best Supported Hardware WebCodecs Encoder Config (Crisp Quality + Controlled File Size!) ----
-export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec) {
+// Calibrated Constant QP values for Ultra (zero sky macroblocking without old QP 17 6 GB bloat)
+function computeTargetQuantizer(quality, isAvc) {
+  if (quality !== "ultra") return null;
+  return isAvc ? 21 : 22;
+}
+
+// Snap rounded 2-decimal NTSC display rates back to exact hardware crystal fractions for 0-drift muxing
+function snapExactFps(fps) {
+  if (Math.abs(fps - 59.94) < 0.02) return 60000 / 1001;
+  if (Math.abs(fps - 29.97) < 0.02) return 30000 / 1001;
+  if (Math.abs(fps - 23.98) < 0.02) return 24000 / 1001;
+  return fps;
+}
+
+// ---- Probe Best Supported Hardware WebCodecs Encoder Config (Constant QP for Ultra + High-Headroom VBR!) ----
+export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec, allowQuantizer = true) {
   if (typeof VideoEncoder === "undefined") return null;
 
   const h264Candidates = [
@@ -359,12 +376,17 @@ export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec
     "avc1.42e01f", // Baseline L3.1
   ];
   const hevcCandidates = ["hvc1.1.6.L153.B0", "hvc1.1.6.L180.00", "hvc1.1.6.L150.B0", "hvc1.1.6.L123.B0"];
-  const codecOrder = prefCodec === "hevc"
-    ? [...hevcCandidates, ...h264Candidates]
-    : [...h264Candidates, ...hevcCandidates];
+  // Keep preferred codec family together so rejecting quantizer on H.264 falls back to H.264 VBR (not HEVC!)
+  const codecGroups = prefCodec === "hevc"
+    ? [hevcCandidates, h264Candidates]
+    : [h264Candidates, hevcCandidates];
 
-  // ALWAYS prioritize latencyMode: "quality" + bitrateMode: "variable" (VBR)!
-  // Avoids BOTH WebRTC realtime 7.5 Mbps starvation AND uncapped QP 17 155 Mbps (6 GB!) file bloat.
+  // For Ultra, try calibrated Constant QP ("quantizer") first so 1-pass GPU H.264/HEVC never starves smooth blue skies;
+  // seamlessly fall back to high-headroom VBR ("variable") / "constant" if the GPU driver rejects "quantizer".
+  const bitrateModes = (allowQuantizer && quality === "ultra")
+    ? ["quantizer", "variable", "constant"]
+    : ["variable", "constant"];
+
   const scales = [1.0, 0.85, 0.75, 0.5];
   for (const sc of scales) {
     const w = Math.max(2, Math.round(reqW * sc) & ~1);
@@ -372,36 +394,41 @@ export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec
     const bitrate = computeTargetBitrateBps(w, h, fps, quality);
     for (const hwMode of ["prefer-hardware", "no-preference"]) {
       for (const latencyMode of ["quality", "realtime"]) {
-        for (const bitrateMode of ["variable", "constant"]) {
-          for (const codec of codecOrder) {
-            const isAvc = codec.startsWith("avc1");
-            const cfg = {
-              codec,
-              width: w,
-              height: h,
-              framerate: fps,
-              bitrate,
-              hardwareAcceleration: hwMode,
-              latencyMode,
-              bitrateMode,
-              ...(isAvc ? { avc: { format: "avc" } } : {}),
-            };
-            try {
-              const sup = await VideoEncoder.isConfigSupported(cfg);
-              if (sup?.supported) {
-                return {
-                  config: sup.config || cfg,
-                  width: w,
-                  height: h,
-                  codec,
-                  hwMode,
-                  latencyMode,
-                  bitrateMode,
-                  bitrate,
-                  quantizer: null,
-                };
-              }
-            } catch {}
+        for (const codecList of codecGroups) {
+          for (const bitrateMode of bitrateModes) {
+            const isQuantizer = bitrateMode === "quantizer";
+            for (const codec of codecList) {
+              const isAvc = codec.startsWith("avc1");
+              const cfg = {
+                codec,
+                width: w,
+                height: h,
+                framerate: fps,
+                hardwareAcceleration: hwMode,
+                latencyMode,
+                bitrateMode,
+                ...(isQuantizer ? {} : { bitrate }),
+                ...(isAvc ? { avc: { format: "avc" } } : {}),
+              };
+              try {
+                const sup = await VideoEncoder.isConfigSupported(cfg);
+                // Ensure browser actually accepted "quantizer" and did not silently strip it
+                if (sup?.supported && (!isQuantizer || sup.config?.bitrateMode === "quantizer")) {
+                  const qp = isQuantizer ? computeTargetQuantizer(quality, isAvc) : null;
+                  return {
+                    config: sup.config || cfg,
+                    width: w,
+                    height: h,
+                    codec,
+                    hwMode,
+                    latencyMode,
+                    bitrateMode,
+                    bitrate,
+                    quantizer: qp,
+                  };
+                }
+              } catch {}
+            }
           }
         }
       }
@@ -478,9 +505,10 @@ export async function exportVideoInBrowser({
   const srcW = state.videoMeta?.width || 1920;
   const srcH = state.videoMeta?.height || 1080;
   const srcFps = Math.min(120, Math.max(15, Number(state.videoMeta?.fps) || 30));
-  const outFps = (!videoFps || videoFps === "original")
+  const rawOutFps = (!videoFps || videoFps === "original")
     ? Math.min(60, Math.max(24, srcFps))
     : Math.min(60, Math.max(15, Number(videoFps) || 30));
+  const outFps = snapExactFps(rawOutFps);
   const hudUpdateHz = Math.min(outFps, Math.max(10, Number(overlayFps) || 15));
 
   const reqDims = computeWebExportDimensions(srcW, srcH, resolution, aspect);
@@ -494,14 +522,41 @@ export async function exportVideoInBrowser({
         start: Math.max(0, trimStart || 0),
         end: Math.max((trimStart || 0) + 0.25, trimEnd || fullDur),
       }]);
-  const clipDur = normSegments.reduce((acc, s) => acc + Math.max(0.1, s.end - s.start), 0);
 
-  const encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec);
+  let encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec, true);
   if (!encChoice) {
     throw new Error("El navegador no suporta WebCodecs MP4 (usa Chrome/Edge actualitzat o el servidor local start_gotelem.bat).");
   }
 
-  const { width: outW, height: outH, config: encConfig, codec: chosenCodec, hwMode, bitrateMode, quantizer } = encChoice;
+  let encoderError = null;
+  let muxer = null;
+  let encoder = new VideoEncoder({
+    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+    error: (err) => { encoderError = err; },
+  });
+  try {
+    encoder.configure(encChoice.config);
+  } catch (cfgErr) {
+    // Seamless fallback to VBR if the driver rejects "quantizer" at configure() time
+    if (encChoice.bitrateMode === "quantizer") {
+      try { if (encoder.state !== "closed") encoder.close(); } catch {}
+      encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec, false);
+      if (!encChoice) throw cfgErr;
+      encoderError = null;
+      encoder = new VideoEncoder({
+        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+        error: (err) => { encoderError = err; },
+      });
+      encoder.configure(encChoice.config);
+    } else {
+      try { if (encoder.state !== "closed") encoder.close(); } catch {}
+      throw cfgErr;
+    }
+  }
+
+  const { width: outW, height: outH, codec: chosenCodec, hwMode, bitrateMode, quantizer } = encChoice;
+  // 180000 timescale divides 60, 59.94 (60000/1001 -> 3003 ticks), 50, 30, 29.97, 25, 24 exactly!
+  muxer = new Mp4Muxer({ width: outW, height: outH, codec: chosenCodec, timescale: 180000, fps: outFps });
 
   // Render HUD at max 1920px long edge (4x fewer CPU pixels at 4K, razor-sharp when GPU-upscaled!)
   const hudScale = Math.min(1.0, 1920 / Math.max(outW, outH));
@@ -512,7 +567,7 @@ export async function exportVideoInBrowser({
   hudCanvas.height = hudH;
   const hudCtx = hudCanvas.getContext("2d");
 
-  // Single-pass 100% GPU WebGL2 renderer (warps lens + composites u_hudTex on GPU -> ZERO 33MB 2D canvas readbacks!)
+  // Single-pass 100% GPU WebGL2 renderer (warps lens + dither + composites u_hudTex on GPU -> ZERO 33MB 2D readbacks!)
   const offLensCanvas = document.createElement("canvas");
   offLensCanvas.width = outW;
   offLensCanvas.height = outH;
@@ -532,20 +587,15 @@ export async function exportVideoInBrowser({
     aspect: aspect || state.lens.aspect || "original",
   };
 
-  const muxer = new Mp4Muxer({ width: outW, height: outH, codec: chosenCodec, timescale: 90000 });
-  let encoderError = null;
-  const encoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-    error: (err) => { encoderError = err; },
-  });
-  encoder.configure(encConfig);
-
-  const frameDurUs = Math.round(1_000_000 / outFps);
   // Integer 1-second GOP (must be Math.round so NTSC 59.94/29.97fps still emits keyframes!)
   // Prevents macroblocking / sky banding in 1-pass hardware WebCodecs and gives instant seeking.
   const keyInterval = Math.max(1, Math.round(outFps));
   let lastHudBucket = -1;
-  const encodeExtraOpts = {};
+  const isAvcCodec = chosenCodec.startsWith("avc1");
+  const isHevcCodec = chosenCodec.startsWith("hvc1") || chosenCodec.startsWith("hev1");
+  const encodeExtraOpts = (bitrateMode === "quantizer" && Number.isFinite(quantizer))
+    ? (isAvcCodec ? { avc: { quantizer } } : isHevcCodec ? { hevc: { quantizer } } : {})
+    : {};
 
   const renderCompositeAndEncode = async (srcDrawable, sw, sh, tVideoSec, frameIdx) => {
     if (encoderError) throw encoderError;
@@ -581,242 +631,268 @@ export async function exportVideoInBrowser({
       frameSource = compCanvas;
     }
 
-    const vf = new VideoFrame(frameSource, { timestamp: frameIdx * frameDurUs, duration: frameDurUs });
-    encoder.encode(vf, { keyFrame: (frameIdx % keyInterval) === 0, ...encodeExtraOpts });
-    vf.close();
+    const tsUs = Math.round((frameIdx * 1_000_000) / outFps);
+    const nextTsUs = Math.round(((frameIdx + 1) * 1_000_000) / outFps);
+    const durUs = Math.max(1, nextTsUs - tsUs);
+    const vf = new VideoFrame(frameSource, { timestamp: tsUs, duration: durUs });
+    try {
+      encoder.encode(vf, { keyFrame: (frameIdx % keyInterval) === 0, ...encodeExtraOpts });
+    } finally {
+      vf.close();
+    }
   };
 
   const t0 = performance.now();
-  const hwTag = hwMode === "prefer-hardware" ? "GPU Hardware" : "WebCodecs CPU (usa start_gotelem.bat per NVENC 3×)";
+  const codecTag = isHevcCodec ? "HEVC" : "H.264";
+  const rcTag = bitrateMode === "quantizer" && Number.isFinite(quantizer)
+    ? `${codecTag} QP ${quantizer}`
+    : bitrateMode === "constant"
+      ? `${codecTag} CBR`
+      : `${codecTag} VBR`;
+  const hwTag = hwMode === "prefer-hardware"
+    ? `GPU Hardware (${rcTag})`
+    : `WebCodecs CPU (${rcTag} · usa start_gotelem.bat per NVENC 3×)`;
 
-  // ---- PATH A: Real Local GoPro MP4 File ----
-  if (file && videoUrl) {
-    onProgress({ pct: 1, status: `Analitzant pistes MP4 (${outW}×${outH})...`, sub: hwTag });
-    const tracks = await demuxMp4MediaTracks(file).catch((e) => {
-      console.warn("MP4 demux fallback:", e);
-      return { video: null, audio: null };
-    });
+  try {
+    // ---- PATH A: Real Local GoPro MP4 File ----
+    if (file && videoUrl) {
+      onProgress({ pct: 1, status: `Analitzant pistes MP4 (${outW}×${outH})...`, sub: hwTag });
+      const tracks = await demuxMp4MediaTracks(file).catch((e) => {
+        console.warn("MP4 demux fallback:", e);
+        return { video: null, audio: null };
+      });
 
-    if (!muteAudio && tracks.audio) {
-      const joinedAudio = [];
-      for (const seg of normSegments) {
-        const part = await extractAudioSegment(file, tracks.audio, seg.start, seg.end).catch(() => null);
-        if (part?.length) joinedAudio.push(...part);
+      if (!muteAudio && tracks.audio) {
+        const joinedAudio = [];
+        for (const seg of normSegments) {
+          const part = await extractAudioSegment(file, tracks.audio, seg.start, seg.end).catch(() => null);
+          if (part?.length) joinedAudio.push(...part);
+        }
+        if (joinedAudio.length) muxer.setAudioTrack(tracks.audio, joinedAudio);
       }
-      if (joinedAudio.length) muxer.setAudioTrack(tracks.audio, joinedAudio);
-    }
 
-    const decChoice = await selectDecoderConfig(tracks.video);
+      const decChoice = await selectDecoderConfig(tracks.video);
 
-    if (decChoice) {
-      const samples = tracks.video.samples;
-      const segPlans = normSegments.map((seg) => ({
-        start: seg.start,
-        end: seg.end,
-        frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
-      }));
-      const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
-      let outFrameIdx = 0;
-      const frameStepSec = 1 / outFps;
+      if (decChoice) {
+        const samples = tracks.video.samples;
+        const segPlans = normSegments.map((seg) => ({
+          start: seg.start,
+          end: seg.end,
+          frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
+        }));
+        const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
+        let outFrameIdx = 0;
+        const frameStepSec = 1 / outFps;
 
-      for (let segIdx = 0; segIdx < segPlans.length && !isCancelled() && !encoderError; segIdx++) {
-        const sp = segPlans[segIdx];
-        const tStart = sp.start;
-        const tEnd = sp.end;
-        const segTargetEndFrame = outFrameIdx + sp.frameCount;
-        let segLocalFrame = 0;
-        let nextTargetPts = tStart;
-        lastHudBucket = -1;
+        for (let segIdx = 0; segIdx < segPlans.length && !isCancelled() && !encoderError; segIdx++) {
+          const sp = segPlans[segIdx];
+          const tStart = sp.start;
+          const tEnd = sp.end;
+          const segTargetEndFrame = outFrameIdx + sp.frameCount;
+          let segLocalFrame = 0;
+          let nextTargetPts = tStart;
+          lastHudBucket = -1;
 
-        let startIdx = 0;
-        for (let i = 0; i < samples.length; i++) {
-          if (samples[i].ptsSec <= tStart + 0.001 && samples[i].isKey) startIdx = i;
-          if (samples[i].ptsSec > tStart + 0.001) break;
-        }
-        let endIdx = samples.length - 1;
-        for (let i = startIdx; i < samples.length; i++) {
-          if (samples[i].ptsSec >= tEnd) { endIdx = i; break; }
-        }
+          let startIdx = 0;
+          for (let i = 0; i < samples.length; i++) {
+            if (samples[i].ptsSec <= tStart + 0.001 && samples[i].isKey) startIdx = i;
+            if (samples[i].ptsSec > tStart + 0.001) break;
+          }
+          // Look ahead a few samples past tEnd so B-frames with pts < tEnd after a future P-frame are never dropped
+          let endIdx = samples.length - 1;
+          for (let i = startIdx; i < samples.length; i++) {
+            if (samples[i].ptsSec >= tEnd) { endIdx = Math.min(samples.length - 1, i + 8); break; }
+          }
 
-        const decodedQueue = [];
-        let decError = null;
+          const decodedQueue = [];
+          let decError = null;
 
-        const decoder = new VideoDecoder({
-          output: (vFrame) => {
-            const ptsSec = vFrame.timestamp / 1_000_000;
-            if (ptsSec + frameStepSec * 0.45 < nextTargetPts || outFrameIdx >= segTargetEndFrame) {
-              vFrame.close();
-              return;
+          const decoder = new VideoDecoder({
+            output: (vFrame) => {
+              const ptsSec = vFrame.timestamp / 1_000_000;
+              if (ptsSec + frameStepSec * 0.45 < nextTargetPts || outFrameIdx >= segTargetEndFrame) {
+                vFrame.close();
+                return;
+              }
+              decodedQueue.push(vFrame);
+            },
+            error: (err) => { decError = err; },
+          });
+          decoder.configure(decChoice.config);
+
+          const segTag = segPlans.length > 1 ? ` · Retall ${segIdx + 1}/${segPlans.length}` : "";
+          const drainDecoded = async () => {
+            while (decodedQueue.length && !isCancelled() && !encoderError) {
+              const vf = decodedQueue.shift();
+              try {
+                const ptsSec = vf.timestamp / 1_000_000;
+                while (outFrameIdx < segTargetEndFrame && nextTargetPts <= ptsSec + frameStepSec * 0.5) {
+                  await renderCompositeAndEncode(vf, vf.displayWidth || tracks.video.width, vf.displayHeight || tracks.video.height, nextTargetPts, outFrameIdx);
+                  outFrameIdx++;
+                  segLocalFrame++;
+                  nextTargetPts = tStart + segLocalFrame * frameStepSec;
+                  if (outFrameIdx % 6 === 0 || outFrameIdx === totalOutFrames) {
+                    const elapsed = (performance.now() - t0) / 1000;
+                    const fpsNow = outFrameIdx / Math.max(0.1, elapsed);
+                    const eta = Math.max(0, (totalOutFrames - outFrameIdx) / Math.max(0.1, fpsNow));
+                    onProgress({
+                      pct: Math.min(98, Math.round((outFrameIdx / totalOutFrames) * 100)),
+                      status: `Exportant MP4 (${outW}×${outH}) · ${hwTag}${segTag}`,
+                      sub: `Frame ${outFrameIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
+                    });
+                  }
+                }
+              } finally {
+                vf.close();
+              }
             }
-            decodedQueue.push(vFrame);
-          },
-          error: (err) => { decError = err; },
-        });
-        decoder.configure(decChoice.config);
+          };
 
-        const segTag = segPlans.length > 1 ? ` · Retall ${segIdx + 1}/${segPlans.length}` : "";
-        const drainDecoded = async () => {
-          while (decodedQueue.length && !isCancelled()) {
-            const vf = decodedQueue.shift();
-            const ptsSec = vf.timestamp / 1_000_000;
-            while (outFrameIdx < segTargetEndFrame && nextTargetPts <= ptsSec + frameStepSec * 0.5) {
-              await renderCompositeAndEncode(vf, vf.displayWidth || tracks.video.width, vf.displayHeight || tracks.video.height, nextTargetPts, outFrameIdx);
-              outFrameIdx++;
-              segLocalFrame++;
-              nextTargetPts = tStart + segLocalFrame * frameStepSec;
-              if (outFrameIdx % 6 === 0 || outFrameIdx === totalOutFrames) {
+          try {
+            let i = startIdx;
+            while (i <= endIdx && !isCancelled() && !decError && !encoderError && outFrameIdx < segTargetEndFrame) {
+              let j = i;
+              const bStart = samples[i].offset;
+              let bEnd = bStart + samples[i].size;
+              while (j + 1 <= endIdx && samples[j + 1].offset - bEnd < 262144 && (samples[j + 1].offset + samples[j + 1].size - bStart) < 8_000_000) {
+                j++;
+                bEnd = Math.max(bEnd, samples[j].offset + samples[j].size);
+              }
+              const sliceBuf = new Uint8Array(await file.slice(bStart, bEnd).arrayBuffer());
+              for (let k = i; k <= j && !isCancelled() && !decError && !encoderError && outFrameIdx < segTargetEndFrame; k++) {
+                const s = samples[k];
+                while ((decoder.decodeQueueSize > 8 || decodedQueue.length >= 2) && !isCancelled() && !decError && !encoderError) {
+                  if (decodedQueue.length) await drainDecoded();
+                  else await new Promise((r) => setTimeout(r, 2));
+                }
+                if (isCancelled() || decError || encoderError || outFrameIdx >= segTargetEndFrame) break;
+                const rel = s.offset - bStart;
+                decoder.decode(new EncodedVideoChunk({
+                  type: s.isKey ? "key" : "delta",
+                  timestamp: Math.round(s.ptsSec * 1_000_000),
+                  duration: Math.round(s.durSec * 1_000_000),
+                  data: sliceBuf.subarray(rel, rel + s.size),
+                }));
+                if (decodedQueue.length >= 1) await drainDecoded();
+              }
+              i = j + 1;
+            }
+
+            if (!decError && !encoderError && !isCancelled()) {
+              await drainDecoded();
+              if (outFrameIdx < segTargetEndFrame && decoder.state === "configured") {
+                let flushing = true;
+                const flushPromise = decoder.flush()
+                  .catch((err) => { if (!decError) decError = err; })
+                  .finally(() => { flushing = false; });
+                while (flushing && !isCancelled() && !decError && !encoderError) {
+                  if (decodedQueue.length) await drainDecoded();
+                  else await new Promise((r) => setTimeout(r, 4));
+                }
+                await flushPromise;
+              }
+              await drainDecoded();
+            }
+          } finally {
+            while (decodedQueue.length) decodedQueue.shift().close();
+            try { if (decoder.state !== "closed") decoder.close(); } catch {}
+          }
+          if (decError) throw decError;
+        }
+      } else {
+        // ---- PATH B: Detached Invisible Muted <video> (NEVER touches visible stage!) ----
+        const offVideo = await createDetachedVideo(videoUrl);
+        const segPlans = normSegments.map((seg) => ({
+          start: seg.start,
+          frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
+        }));
+        const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
+        let outIdx = 0;
+        try {
+          for (const sp of segPlans) {
+            lastHudBucket = -1;
+            for (let f = 0; f < sp.frameCount; f++) {
+              if (isCancelled() || encoderError) break;
+              const ft = sp.start + f / outFps;
+              await seekVideoTo(offVideo, ft);
+              await renderCompositeAndEncode(offVideo, offVideo.videoWidth || srcW, offVideo.videoHeight || srcH, ft, outIdx);
+              outIdx++;
+              if (outIdx % 3 === 0 || outIdx === totalOutFrames) {
                 const elapsed = (performance.now() - t0) / 1000;
-                const fpsNow = outFrameIdx / Math.max(0.1, elapsed);
-                const eta = Math.max(0, (totalOutFrames - outFrameIdx) / Math.max(0.1, fpsNow));
+                const fpsNow = outIdx / Math.max(0.1, elapsed);
+                const eta = Math.max(0, (totalOutFrames - outIdx) / Math.max(0.1, fpsNow));
                 onProgress({
-                  pct: Math.min(98, Math.round((outFrameIdx / totalOutFrames) * 100)),
-                  status: `Exportant MP4 (${outW}×${outH}) · ${hwTag}${segTag}`,
-                  sub: `Frame ${outFrameIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
+                  pct: Math.min(98, Math.round((outIdx / totalOutFrames) * 100)),
+                  status: `Exportant MP4 (${outW}×${outH}) en segon pla...`,
+                  sub: `Frame ${outIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
                 });
               }
             }
-            vf.close();
           }
-        };
-
-        let i = startIdx;
-        while (i <= endIdx && !isCancelled() && !decError && outFrameIdx < segTargetEndFrame) {
-          let j = i;
-          const bStart = samples[i].offset;
-          let bEnd = bStart + samples[i].size;
-          while (j + 1 <= endIdx && samples[j + 1].offset - bEnd < 262144 && (samples[j + 1].offset + samples[j + 1].size - bStart) < 8_000_000) {
-            j++;
-            bEnd = Math.max(bEnd, samples[j].offset + samples[j].size);
-          }
-          const sliceBuf = new Uint8Array(await file.slice(bStart, bEnd).arrayBuffer());
-          for (let k = i; k <= j && !isCancelled() && !decError && !encoderError && outFrameIdx < segTargetEndFrame; k++) {
-            const s = samples[k];
-            while ((decoder.decodeQueueSize > 8 || decodedQueue.length >= 2) && !isCancelled() && !decError && !encoderError) {
-              if (decodedQueue.length) await drainDecoded();
-              else await new Promise((r) => setTimeout(r, 2));
-            }
-            if (isCancelled() || decError || encoderError || outFrameIdx >= segTargetEndFrame) break;
-            const rel = s.offset - bStart;
-            decoder.decode(new EncodedVideoChunk({
-              type: s.isKey ? "key" : "delta",
-              timestamp: Math.round(s.ptsSec * 1_000_000),
-              duration: Math.round(s.durSec * 1_000_000),
-              data: sliceBuf.subarray(rel, rel + s.size),
-            }));
-            if (decodedQueue.length >= 1) await drainDecoded();
-          }
-          i = j + 1;
+        } finally {
+          offVideo.src = "";
+          offVideo.load();
         }
-
-        if (!decError && !encoderError && !isCancelled()) {
-          await drainDecoded();
-          if (outFrameIdx < segTargetEndFrame && decoder.state === "configured") {
-            let flushing = true;
-            const flushPromise = decoder.flush()
-              .catch((err) => { if (!decError) decError = err; })
-              .finally(() => { flushing = false; });
-            while (flushing && !isCancelled() && !decError && !encoderError) {
-              if (decodedQueue.length) await drainDecoded();
-              else await new Promise((r) => setTimeout(r, 4));
-            }
-            await flushPromise;
-          }
-          await drainDecoded();
-        }
-        while (decodedQueue.length) decodedQueue.shift().close();
-        try { if (decoder.state !== "closed") decoder.close(); } catch {}
-        if (decError) throw decError;
       }
     } else {
-      // ---- PATH B: Detached Invisible Muted <video> (NEVER touches visible stage!) ----
-      const offVideo = await createDetachedVideo(videoUrl);
-      const segPlans = normSegments.map((seg) => ({
-        start: seg.start,
-        frameCount: Math.max(1, Math.round((seg.end - seg.start) * outFps)),
-      }));
-      const totalOutFrames = segPlans.reduce((acc, sp) => acc + sp.frameCount, 0);
-      let outIdx = 0;
-      try {
-        for (const sp of segPlans) {
-          lastHudBucket = -1;
-          for (let f = 0; f < sp.frameCount; f++) {
-            if (isCancelled()) break;
-            const ft = sp.start + f / outFps;
-            await seekVideoTo(offVideo, ft);
-            await renderCompositeAndEncode(offVideo, offVideo.videoWidth || srcW, offVideo.videoHeight || srcH, ft, outIdx);
-            outIdx++;
-            if (outIdx % 3 === 0 || outIdx === totalOutFrames) {
-              const elapsed = (performance.now() - t0) / 1000;
-              const fpsNow = outIdx / Math.max(0.1, elapsed);
-              const eta = Math.max(0, (totalOutFrames - outIdx) / Math.max(0.1, fpsNow));
-              onProgress({
-                pct: Math.min(98, Math.round((outIdx / totalOutFrames) * 100)),
-                status: `Exportant MP4 (${outW}×${outH}) en segon pla...`,
-                sub: `Frame ${outIdx}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
-              });
-            }
-          }
+      // ---- PATH C: Offline Demo Mode Render (60-200 FPS!) ----
+      const demoTimes = [];
+      for (const seg of normSegments) {
+        const cnt = Math.max(1, Math.round((seg.end - seg.start) * outFps));
+        for (let f = 0; f < cnt && demoTimes.length < Math.round(15 * outFps); f++) {
+          demoTimes.push(seg.start + f / outFps);
         }
-      } finally {
-        offVideo.src = "";
-        offVideo.load();
       }
-    }
-  } else {
-    // ---- PATH C: Offline Demo Mode Render (60-200 FPS!) ----
-    const demoTimes = [];
-    for (const seg of normSegments) {
-      const cnt = Math.max(1, Math.round((seg.end - seg.start) * outFps));
-      for (let f = 0; f < cnt && demoTimes.length < Math.round(15 * outFps); f++) {
-        demoTimes.push(seg.start + f / outFps);
-      }
-    }
-    const totalOutFrames = Math.max(1, demoTimes.length);
-    const demoSrcCanvas = document.createElement("canvas");
-    const dSrcW = Math.min(1920, Math.max(960, Math.round(outW * 0.75)));
-    const dSrcH = Math.round(dSrcW * (7 / 8));
-    demoSrcCanvas.width = dSrcW;
-    demoSrcCanvas.height = dSrcH;
+      const totalOutFrames = Math.max(1, demoTimes.length);
+      const demoSrcCanvas = document.createElement("canvas");
+      const dSrcW = Math.min(1920, Math.max(960, Math.round(outW * 0.75)));
+      const dSrcH = Math.round(dSrcW * (7 / 8));
+      demoSrcCanvas.width = dSrcW;
+      demoSrcCanvas.height = dSrcH;
 
-    for (let i = 0; i < totalOutFrames; i++) {
-      if (isCancelled()) break;
-      const ft = demoTimes[i];
-      drawDemoFn(demoSrcCanvas, dSrcW, dSrcH, ft);
-      await renderCompositeAndEncode(demoSrcCanvas, dSrcW, dSrcH, ft, i);
-      if (i % 6 === 0 || i === totalOutFrames - 1) {
-        const elapsed = (performance.now() - t0) / 1000;
-        const fpsNow = (i + 1) / Math.max(0.1, elapsed);
-        const eta = Math.max(0, (totalOutFrames - i - 1) / Math.max(0.1, fpsNow));
-        onProgress({
-          pct: Math.min(98, Math.round(((i + 1) / totalOutFrames) * 100)),
-          status: `Renderitzant MP4 Demo (${outW}×${outH})...`,
-          sub: `Frame ${i + 1}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
-        });
+      for (let i = 0; i < totalOutFrames; i++) {
+        if (isCancelled() || encoderError) break;
+        const ft = demoTimes[i];
+        drawDemoFn(demoSrcCanvas, dSrcW, dSrcH, ft);
+        await renderCompositeAndEncode(demoSrcCanvas, dSrcW, dSrcH, ft, i);
+        if (i % 6 === 0 || i === totalOutFrames - 1) {
+          const elapsed = (performance.now() - t0) / 1000;
+          const fpsNow = (i + 1) / Math.max(0.1, elapsed);
+          const eta = Math.max(0, (totalOutFrames - i - 1) / Math.max(0.1, fpsNow));
+          onProgress({
+            pct: Math.min(98, Math.round(((i + 1) / totalOutFrames) * 100)),
+            status: `Renderitzant MP4 Demo (${outW}×${outH})...`,
+            sub: `Frame ${i + 1}/${totalOutFrames} · ${fpsNow.toFixed(1)} fps · Restant: ~${eta.toFixed(0)}s`,
+          });
+        }
       }
     }
-  }
 
-  if (isCancelled()) {
+    if (isCancelled()) {
+      return null;
+    }
+
+    onProgress({ pct: 99, status: "Empaquetant contenidor .MP4 FastStart...", sub: hwTag });
+    if (encoder.state === "configured") {
+      await encoder.flush();
+    }
+    if (encoderError) throw encoderError;
+
+    const blob = muxer.finalize();
+    const elapsedS = ((performance.now() - t0) / 1000).toFixed(1);
+    return {
+      blob,
+      width: outW,
+      height: outH,
+      elapsedS,
+      codec: chosenCodec,
+      hwMode,
+      bitrateMode,
+      quantizer,
+      hasAudio: Boolean(muxer.audioConfig && muxer.audioSamples.length),
+    };
+  } finally {
     try { if (encoder.state !== "closed") encoder.close(); } catch {}
-    return null;
+    offLensRenderer.dispose();
   }
-
-  onProgress({ pct: 99, status: "Empaquetant contenidor .MP4 FastStart...", sub: hwTag });
-  if (encoder.state === "configured") {
-    await encoder.flush();
-    encoder.close();
-  }
-  if (encoderError) throw encoderError;
-
-  const blob = muxer.finalize();
-  const elapsedS = ((performance.now() - t0) / 1000).toFixed(1);
-  return {
-    blob,
-    width: outW,
-    height: outH,
-    elapsedS,
-    codec: chosenCodec,
-    hwMode,
-    hasAudio: Boolean(muxer.audioConfig && muxer.audioSamples.length),
-  };
 }

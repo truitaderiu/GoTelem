@@ -1,14 +1,14 @@
 // GoTelem Studio — Main Application Controller (Local GPU Mode + Standalone GitHub Pages Web Mode)
 
-import { t } from "./i18n.js?v=312";
-import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=312";
-import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=312";
-import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=312";
-import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=312";
-import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=312";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=313";
-import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=312";
-import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=312";
+import { t } from "./i18n.js?v=314";
+import { THEMES, FONT_PACKS, BUILTIN_PRESETS, UNIT_SYSTEMS, formatTimeMMSS, formatDistance, sampleTelemetryAt, sampleHorizonAt } from "./themes.js?v=314";
+import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, setDirectTileMode, prewarmMapTiles } from "./gauges.js?v=314";
+import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=314";
+import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=314";
+import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=314";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=314";
+import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=314";
+import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=314";
 
 const DEFAULT_CUSTOM_THEME = {
   bgHex: "#0c121e",
@@ -150,6 +150,11 @@ function applySnapshot(snapStr) {
   state.widgets = data.widgets;
   state.global = data.global;
   if (data.lens) state.lens = { ...DEFAULT_LENS_CONFIG, ...data.lens };
+  if (state.selectedWidgetId && !state.widgets.some((w) => w.id === state.selectedWidgetId)) {
+    state.selectedWidgetId = null;
+    $("btnDeselectWidget").style.display = "none";
+    $("inspectorTitle").textContent = t(state.lang, "inspectorGlobal");
+  }
   $("themeSelect").value = state.themeId;
   layoutStage();
   renderLeftDock();
@@ -1217,11 +1222,15 @@ function renderLeftDock() {
     `;
     card.querySelector('[data-act="jump"]').onclick = () => seekTo(ev.t);
     card.querySelector('[data-act="trim"]').onclick = () => {
-      const dur = state.videoMeta?.duration_s || state.telemetry.duration_s || 60;
-      state.trimStart = Math.max(0, ev.t - 5);
-      state.trimEnd = Math.min(dur, ev.t + 5);
+      const dur = getClipDuration();
+      const s = Math.max(0, ev.t - 5);
+      const e = Math.min(dur, ev.t + 5);
+      state.segments = [{ id: "seg_1", start: s, end: Math.max(s + 0.2, e) }];
+      state.activeSegmentId = "seg_1";
+      state.activeTrimHandle = "in";
+      ensureValidSegments();
+      renderSegmentPills();
       seekTo(state.trimStart);
-      renderTimeline(timelineCanvas, state);
       showToast(`Retallat: ${formatTimeMMSS(state.trimStart)} – ${formatTimeMMSS(state.trimEnd)}`);
     };
     list.appendChild(card);
@@ -1247,11 +1256,16 @@ function renderLeftDock() {
       `;
       card.querySelector('[data-act="jump"]').onclick = () => seekTo(Math.max(0, j.t_start - 0.5));
       card.querySelector('[data-act="trim"]').onclick = () => {
-        const dur = state.videoMeta?.duration_s || 60;
-        state.trimStart = Math.max(0, j.t_start - 3.5);
-        state.trimEnd = Math.min(dur, j.t_end + 3.5);
+        const dur = getClipDuration();
+        const s = Math.max(0, j.t_start - 3.5);
+        const e = Math.min(dur, j.t_end + 3.5);
+        state.segments = [{ id: "seg_1", start: s, end: Math.max(s + 0.2, e) }];
+        state.activeSegmentId = "seg_1";
+        state.activeTrimHandle = "in";
+        ensureValidSegments();
+        renderSegmentPills();
         seekTo(state.trimStart);
-        renderTimeline(timelineCanvas, state);
+        showToast(`Retallat: ${formatTimeMMSS(state.trimStart)} – ${formatTimeMMSS(state.trimEnd)}`);
       };
       jList.appendChild(card);
     });
@@ -1874,6 +1888,7 @@ function renderInspector() {
     const ev = (node.type === "range" || node.type === "text") ? "oninput" : "onchange";
     node[ev] = (e) => {
       const val = isCheck ? e.target.checked : parse(e.target.value);
+      if (typeof val === "number" && !Number.isFinite(val)) return;
       p[key] = val;
       const valSpan = $(`${id}_val`);
       if (valSpan) valSpan.textContent = formatRangeLabel(id, val);
@@ -1882,10 +1897,11 @@ function renderInspector() {
     };
   };
 
-  $("wpX").onchange = (e) => { w.x = Math.max(-0.05, Math.min(1 - w.w, Number(e.target.value) / 100)); pushHistory(); syncBox(); };
-  $("wpY").onchange = (e) => { w.y = Math.max(-0.05, Math.min(1 - w.h, Number(e.target.value) / 100)); pushHistory(); syncBox(); };
-  $("wpW").onchange = (e) => { w.w = Math.max(0.05, Math.min(1, Number(e.target.value) / 100)); if (w.x + w.w > 1) w.x = Math.max(0, 1 - w.w); pushHistory(); syncBox(); renderInspector(); };
-  $("wpH").onchange = (e) => { w.h = Math.max(0.03, Math.min(1, Number(e.target.value) / 100)); if (w.y + w.h > 1) w.y = Math.max(0, 1 - w.h); pushHistory(); syncBox(); renderInspector(); };
+  const safeNum = (v, fallback = 0) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+  $("wpX").onchange = (e) => { w.x = Math.max(-0.05, Math.min(1 - w.w, safeNum(e.target.value, w.x * 100) / 100)); pushHistory(); syncBox(); };
+  $("wpY").onchange = (e) => { w.y = Math.max(-0.05, Math.min(1 - w.h, safeNum(e.target.value, w.y * 100) / 100)); pushHistory(); syncBox(); };
+  $("wpW").onchange = (e) => { w.w = Math.max(0.03, Math.min(1, safeNum(e.target.value, w.w * 100) / 100)); if (w.x + w.w > 1) w.x = Math.max(0, 1 - w.w); pushHistory(); syncBox(); renderInspector(); };
+  $("wpH").onchange = (e) => { w.h = Math.max(0.018, Math.min(1, safeNum(e.target.value, w.h * 100) / 100)); if (w.y + w.h > 1) w.y = Math.max(0, 1 - w.h); pushHistory(); syncBox(); renderInspector(); };
   $("wpBackdrop").onchange = (e) => { p.backdrop = e.target.value; pushHistory(); drawCurrentHud(); };
   $("wpOpacity").oninput = (e) => { w.opacity = Number(e.target.value); $("wpOpacity_val").textContent = `${Math.round(w.opacity * 100)}%`; drawCurrentHud(); };
   $("wpRot").oninput = (e) => { p.rotationDeg = Number(e.target.value); $("wpRot_val").textContent = `${p.rotationDeg}°`; drawCurrentHud(); };
@@ -2052,7 +2068,14 @@ function formatRangeLabel(id, val) {
   return String(val);
 }
 
-function esc(s) { return String(s || "").replace(/"/g, "&quot;"); }
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 function deleteSelectedWidget() {
   if (!state.selectedWidgetId) return;
@@ -2076,15 +2099,20 @@ function buildFilterQuery() {
 }
 
 async function reloadTelemetryWithFilters() {
-  if (state.webMode) {
-    if (!state.browserRawGpmf) return;
-    state.telemetry = processTelemetryBrowser(state.browserRawGpmf, state.filters);
-  } else {
-    if (!state.currentVideoPath) return;
-    const resp = await fetch(`/api/telemetry?${buildFilterQuery()}`);
-    const data = await resp.json();
-    if (data.error) { showToast(`Error GPS: ${data.error}`); return; }
-    state.telemetry = data;
+  try {
+    if (state.webMode) {
+      if (!state.browserRawGpmf) return;
+      state.telemetry = processTelemetryBrowser(state.browserRawGpmf, state.filters);
+    } else {
+      if (!state.currentVideoPath) return;
+      const resp = await fetch(`/api/telemetry?${buildFilterQuery()}`);
+      const data = await resp.json();
+      if (data.error) { showToast(`Error GPS: ${data.error}`); return; }
+      state.telemetry = data;
+    }
+  } catch (err) {
+    showToast(`Error recarregant telemetria: ${err.message || err}`);
+    return;
   }
   updateGpsHealthBadge();
   persistLocalPrefs(true);
@@ -2116,9 +2144,17 @@ function updateProxyButton() {
   if (state.webMode || !state.videoMeta) { btn.style.display = "none"; return; }
   btn.style.display = "inline-flex";
   const st = state.proxyStatus;
-  if (state.videoMeta.lrv_path && !state.useProxy) {
-    btn.textContent = "⚡ Usar LRV";
-    btn.onclick = () => switchVideoSource("lrv");
+  if (state.videoMeta.lrv_path && st.status !== "ready") {
+    btn.disabled = false;
+    if (state.useProxy) {
+      btn.textContent = "⚡ LRV Actiu";
+      btn.classList.add("active");
+      btn.onclick = () => switchVideoSource("original");
+    } else {
+      btn.textContent = "⚡ Usar LRV";
+      btn.classList.remove("active");
+      btn.onclick = () => switchVideoSource("lrv");
+    }
     return;
   }
   if (st.status === "building") {
@@ -2182,18 +2218,28 @@ function switchVideoSource(mode) {
 }
 
 // ---- Load Local Server Video OR Browser MP4 File ----
+let _videoLoadSeq = 0;
+
 async function loadVideo(filepath) {
   if (!filepath) return;
+  const seq = ++_videoLoadSeq;
   clearInterval(proxyPollTimer);
   state.currentVideoPath = filepath;
   showToast("Extraient telemetria GPMF...");
 
-  const [probeResp, telemResp] = await Promise.all([
-    fetch(`/api/probe?path=${encodeURIComponent(filepath)}`),
-    fetch(`/api/telemetry?${buildFilterQuery()}`),
-  ]);
-  const probe = await probeResp.json();
-  const telem = await telemResp.json();
+  let probe, telem;
+  try {
+    const [probeResp, telemResp] = await Promise.all([
+      fetch(`/api/probe?path=${encodeURIComponent(filepath)}`),
+      fetch(`/api/telemetry?${buildFilterQuery()}`),
+    ]);
+    probe = await probeResp.json();
+    telem = await telemResp.json();
+  } catch (err) {
+    if (seq === _videoLoadSeq) showToast(`Error carregant vídeo: ${err.message || err}`);
+    return;
+  }
+  if (seq !== _videoLoadSeq) return;
 
   state.videoMeta = probe;
   state.telemetry = telem.error ? null : telem;
@@ -2324,6 +2370,7 @@ async function addBrowserMp4Files(fileList) {
 
 async function activateBrowserClip(clipId) {
   if (clipId === "demo") {
+    _videoLoadSeq++;
     saveActiveBrowserClipState();
     loadDemoSession();
     return;
@@ -2331,6 +2378,7 @@ async function activateBrowserClip(clipId) {
   const clip = state.browserLibrary.find((c) => c.id === clipId);
   if (!clip) return;
 
+  const seq = ++_videoLoadSeq;
   saveActiveBrowserClipState();
   stopDemoPlayback();
   videoEl.pause();
@@ -2346,6 +2394,7 @@ async function activateBrowserClip(clipId) {
       clip.rawGpmf = raw;
       clip.detectedFps = detectedFps || 30;
     }
+    if (seq !== _videoLoadSeq) return;
 
     state.activeBrowserClipId = clip.id;
     state.browserRawGpmf = clip.rawGpmf;
@@ -2355,9 +2404,20 @@ async function activateBrowserClip(clipId) {
 
     videoEl.src = clip.url;
     await new Promise((res) => {
-      videoEl.addEventListener("loadedmetadata", res, { once: true });
-      setTimeout(res, 2500);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        videoEl.removeEventListener("loadedmetadata", done);
+        videoEl.removeEventListener("error", done);
+        res();
+      };
+      const timer = setTimeout(done, 2500);
+      videoEl.addEventListener("loadedmetadata", done);
+      videoEl.addEventListener("error", done);
     });
+    if (seq !== _videoLoadSeq) return;
 
     if (!clip.videoMeta) {
       clip.videoMeta = {
@@ -2559,13 +2619,17 @@ function renderSegmentPills() {
 
 function setSegmentBoundary(edge, tSec, silent = false) {
   const dur = getClipDuration();
-  const seg = getActiveSegment();
+  const segs = ensureValidSegments();
+  const idx = segs.findIndex((s) => s.id === state.activeSegmentId);
+  const seg = idx >= 0 ? segs[idx] : segs[0];
   const minLen = Math.max(0.15, getClipFrameStep() * 3);
+  const minBound = idx > 0 ? segs[idx - 1].end : 0;
+  const maxBound = idx >= 0 && idx + 1 < segs.length ? segs[idx + 1].start : dur;
   state.activeTrimHandle = edge;
   if (edge === "in") {
-    seg.start = Math.max(0, Math.min(seg.end - minLen, tSec));
+    seg.start = Math.max(minBound, Math.min(seg.end - minLen, tSec));
   } else {
-    seg.end = Math.min(dur, Math.max(seg.start + minLen, tSec));
+    seg.end = Math.min(maxBound, Math.max(seg.start + minLen, tSec));
   }
   ensureValidSegments();
   renderSegmentPills();
@@ -2830,6 +2894,40 @@ function refreshGpsLabUI() {
 
 // ---- Export Video (GPU FFmpeg in Local Mode | Hardware WebCodecs MP4 in Static Web Mode) ----
 let _summaryProbeSeq = 0;
+let _lastExportBlobUrl = null;
+
+function updateExportModalModeUI() {
+  const titleEl = $("exportModalTitle");
+  if (titleEl) {
+    titleEl.textContent = t(state.lang, state.webMode ? "exportTitleWeb" : "exportTitleLocal");
+  }
+  const modeSel = $("expMode");
+  if (modeSel) {
+    const localOnly = new Set(["alpha_webm", "alpha_mov", "chroma_green"]);
+    for (const opt of modeSel.options) {
+      if (localOnly.has(opt.value)) {
+        opt.disabled = state.webMode;
+        const base = opt.dataset.baseLabel || opt.textContent.replace(/ \(Només Mode Local\)$/, "");
+        opt.dataset.baseLabel = base;
+        opt.textContent = state.webMode ? `${base} (Només Mode Local)` : base;
+      }
+    }
+    if (state.webMode) modeSel.value = "mp4";
+  }
+  const qualSel = $("expQuality");
+  if (qualSel) {
+    const qLabels = state.webMode
+      ? { ultra: "Ultra (Màxima nitidesa · Cel/Neu nets)", high: "Alta (Recomanat · Equilibrat)", medium: "Mitjana (Més compacte)" }
+      : { ultra: "Ultra (CQ 16)", high: "Alta (CQ 20)", medium: "Mitjana (CQ 25)" };
+    for (const opt of qualSel.options) {
+      if (qLabels[opt.value]) opt.textContent = qLabels[opt.value];
+    }
+    qualSel.title = state.webMode
+      ? "Controla el quantitzador (QP) / bitrate VBR del codificador GPU WebCodecs del navegador"
+      : "Controla la qualitat constant (CQ) del codificador GPU FFmpeg";
+  }
+}
+
 function updateExportSummary() {
   if (!state.videoMeta) return;
   const segs = getJoinedExportSegments();
@@ -2861,21 +2959,37 @@ function updateExportSummary() {
   probeWebEncoderSupport(dims.width, dims.height, outFps, quality, $("expCodec").value).then((info) => {
     if (seq !== _summaryProbeSeq || !info) return;
     const codecTag = info.codec.startsWith("hvc1") ? "HEVC" : "H.264";
+    const rateTag = info.bitrateMode === "quantizer" && info.quantizer != null
+      ? `QP ${info.quantizer}`
+      : info.bitrateMode === "constant"
+        ? "CBR"
+        : "VBR";
     const modeTag = info.latencyMode === "realtime" ? " · realtime" : "";
+    const detail = `${codecTag} · ${rateTag}${modeTag}`;
+    const sizeInfo = info.bitrateMode === "quantizer"
+      ? `${rangeLabel} · MP4 ${dims.width}×${dims.height} @ ${outFps}fps · ${lensTag}`
+      : baseTxt;
     if (info.hwMode === "prefer-hardware") {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU (${codecTag}${modeTag})`;
+      $("expSummaryInfo").textContent = `${sizeInfo} · ⚡ GPU (${detail})`;
     } else {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ CPU (${codecTag} · per NVENC 3× ràpid usa start_gotelem.bat)`;
+      $("expSummaryInfo").textContent = `${sizeInfo} · ⚠️ CPU (${detail} · per NVENC 3× ràpid usa start_gotelem.bat)`;
     }
   }).catch(() => {});
 }
 
 function openExportModal() {
   if (!state.videoMeta) return;
+  updateExportModalModeUI();
+  if (state.exporting) {
+    $("exportModal").classList.add("open");
+    return;
+  }
   if (state.lens.aspect !== "original") $("expAspect").value = state.lens.aspect;
   else if (state.safeArea !== "off") $("expAspect").value = state.safeArea;
   const origOpt = $("expVideoFps")?.querySelector('option[value="original"]');
   if (origOpt) origOpt.textContent = `Original (${state.videoMeta.fps || 30} fps)`;
+  const origResOpt = $("expRes")?.querySelector('option[value="original"]');
+  if (origResOpt) origResOpt.textContent = `Original del vídeo (${state.videoMeta.width}×${state.videoMeta.height})`;
   updateExportSummary();
   $("exportProgressBox").style.display = "none";
   $("exportDoneBox").style.display = "none";
@@ -2943,11 +3057,21 @@ async function runBrowserMp4Export() {
     });
 
     if (res && !state.exportCancelled) {
+      if (_lastExportBlobUrl) {
+        URL.revokeObjectURL(_lastExportBlobUrl);
+        _lastExportBlobUrl = null;
+      }
       const url = URL.createObjectURL(res.blob);
+      _lastExportBlobUrl = url;
       const fname = `${state.browserVideoName.replace(/\.[^.]+$/, "")}_gotelem_${res.width}x${res.height}.mp4`;
       $("expPctText").textContent = "100%";
       $("expProgressFill").style.width = "100%";
-      $("expStatusText").textContent = `MP4 generat en ${res.elapsedS}s (${res.width}×${res.height}${res.hasAudio ? " + àudio original" : ""})!`;
+      const rateInfo = res.bitrateMode === "quantizer" && res.quantizer != null
+        ? ` · QP ${res.quantizer}`
+        : res.bitrateMode === "variable"
+          ? " · VBR"
+          : "";
+      $("expStatusText").textContent = `MP4 generat en ${res.elapsedS}s (${res.width}×${res.height}${rateInfo}${res.hasAudio ? " + àudio original" : ""})!`;
       $("exportDoneBox").style.display = "block";
       $("expDonePath").textContent = `${fname} (${(res.blob.size / 1048576).toFixed(1)} MB)`;
       $("expDownloadLink").href = url;
@@ -3311,6 +3435,7 @@ async function importTemplatesJson(file) {
 function applyLanguage() {
   $("btnLang").textContent = state.lang.toUpperCase();
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(state.lang, el.dataset.i18n); });
+  updateExportModalModeUI();
   renderLeftDock(); renderInspector(); renderWidgetHandles();
 }
 
@@ -3439,10 +3564,12 @@ function bindEvents() {
       if (state.webMode) {
         const stem = (state.browserVideoName || "gotelem").replace(/\.[^.]+$/, "");
         const { blob, ext } = buildDataExportBlob(state.telemetry, fmt, stem);
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
+        a.href = url;
         a.download = `${stem}.${ext}`;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
       } else {
         window.location.href = `/api/export-data?${buildFilterQuery()}&format=${fmt}`;
       }
@@ -3472,8 +3599,8 @@ function bindEvents() {
   $("btnDeselectWidget").onclick = () => selectWidget(null);
 
   $("btnPlayPause").onclick = togglePlayPause;
-  $("btnStepBack").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime - 1 / (state.videoMeta?.fps || 30)); };
-  $("btnStepFwd").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime + 1 / (state.videoMeta?.fps || 30)); };
+  $("btnStepBack").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime - getClipFrameStep()); };
+  $("btnStepFwd").onclick = () => { stopDemoPlayback(); videoEl.pause(); seekTo(state.currentTime + getClipFrameStep()); };
   $("playbackRate").onchange = (e) => { videoEl.playbackRate = Number(e.target.value); };
 
   $("btnTrimIn").onclick = () => setSegmentBoundary("in", state.currentTime);
@@ -3576,17 +3703,43 @@ function bindEvents() {
   });
   $("btnStartExport").onclick = runVideoExport;
   $("btnCancelExport").onclick = () => { state.exportCancelled = true; };
-  $("btnOpenExportsFolder").onclick = () => fetch("/api/exports/open-folder", { method: "POST" });
+  $("btnOpenExportsFolder").onclick = () => fetch("/api/exports/open-folder", { method: "POST" }).catch(() => {});
+
+  window.addEventListener("beforeunload", () => {
+    if (_lastExportBlobUrl) {
+      URL.revokeObjectURL(_lastExportBlobUrl);
+      _lastExportBlobUrl = null;
+    }
+    for (const clip of state.browserLibrary) {
+      if (clip.url) URL.revokeObjectURL(clip.url);
+    }
+  });
 
   document.querySelectorAll("[data-close-modal]").forEach((btn) => { btn.onclick = () => $(btn.dataset.closeModal).classList.remove("open"); });
   window.addEventListener("resize", debounce(layoutStage, 80));
 
   window.addEventListener("keydown", (e) => {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    const openModal = document.querySelector(".modal-backdrop.open");
+    if (openModal) {
+      if (e.key === "Escape") openModal.classList.remove("open");
+      return;
+    }
     const frameStep = getClipFrameStep();
     if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
     else if (e.key === "k" || e.key === "K") { stopDemoPlayback(); videoEl.pause(); updateTimecode(); }
-    else if (e.key === "l" || e.key === "L") { videoEl.playbackRate = Math.min(2, (videoEl.playbackRate || 1) + 0.5); $("playbackRate").value = String(videoEl.playbackRate); videoEl.play().catch(() => {}); }
+    else if (e.key === "l" || e.key === "L") {
+      const rates = [0.25, 0.5, 1, 1.5, 2];
+      const curRate = Number($("playbackRate").value) || 1;
+      const nextRate = rates.find((r) => r > curRate + 0.01) ?? 2;
+      $("playbackRate").value = String(nextRate);
+      videoEl.playbackRate = nextRate;
+      if (state.webMode && !state.browserVideoUrl) {
+        if (!state.demoPlaying) togglePlayPause();
+      } else {
+        videoEl.play().catch(() => {});
+      }
+    }
     else if (e.key === "j" || e.key === "J") { seekTo(state.currentTime - 2); }
     else if (e.key === "ArrowLeft" && e.altKey) { e.preventDefault(); nudgeActiveTrimHandle(e.shiftKey ? -10 : -1); }
     else if (e.key === "ArrowRight" && e.altKey) { e.preventDefault(); nudgeActiveTrimHandle(e.shiftKey ? 10 : 1); }
@@ -3612,9 +3765,7 @@ function bindEvents() {
       document.querySelector(`.dock-tab[data-tab="${tabId}"]`)?.click();
     }
     else if (e.key === "Escape") {
-      const openModal = document.querySelector(".modal-backdrop.open");
-      if (openModal) openModal.classList.remove("open");
-      else if (state.selectedWidgetId) selectWidget(null);
+      if (state.selectedWidgetId) selectWidget(null);
     }
     else if (e.key === "Delete" || e.key === "Backspace") { if (state.selectedWidgetId) { e.preventDefault(); deleteSelectedWidget(); } }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); }

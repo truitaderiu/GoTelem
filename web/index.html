@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700&family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700;800&family=Orbitron:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=313" />
+  <link rel="stylesheet" href="./styles.css?v=314" />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
@@ -24,7 +24,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.3</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.4</button>
         </div>
 
         <div class="video-switcher-group">
@@ -251,7 +251,7 @@
   <div class="modal-backdrop" id="exportModal">
     <div class="modal-card">
       <div class="modal-head">
-        <span>🎬 <span data-i18n="exportTitle">Exportar Vídeo amb Overlay (GPU FFmpeg)</span></span>
+        <span>🎬 <span id="exportModalTitle" data-i18n="exportTitle">Exportar Vídeo amb Overlay (GPU FFmpeg)</span></span>
         <button class="btn btn-sm btn-icon" data-close-modal="exportModal">✕</button>
       </div>
       <div class="modal-body">
@@ -502,7 +502,16 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.3 — Exportació WebCodecs Nítida a 1080p/59.94fps (Sense Blocs al Cel)</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.4 — Qualitat Constant QP + Dither al Cel, Google Drive OAuth en Local i Auditoria Completa</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>🎬 WebCodecs GPU sense blocs al cel (<code>QP 21/22</code> + Dither WebGL2 + Muxer BT.709):</b> mode <b>Ultra</b> amb quantitzador constant (<code>QP 21</code> H.264 / <code>QP 22</code> HEVC) amb retorn segur a VBR calibrat (44 Mbps a 1080p60 / 90 Mbps a 4K60), dither triangular 8-bit al shader WebGL2 per eliminar el banding del cel, composició premultiplicada del HUD sense halos foscos, correcció crítica de detecció Annex-B al muxer MP4, etiqueta de color BT.709 (<code>colr</code>) i sincronització NTSC exacta (<code>60000/1001</code>).</li>
+            <li><b>☁️ Google Drive OAuth llest en Mode Local (<code>localhost</code>):</b> <code>start_gotelem.py</code>/<code>.bat</code>/<code>.command</code> ara obren <code>http://localhost:8765</code> en lloc de <code>127.0.0.1</code> (evitant <code>Error 400: origin_mismatch</code>), i el popover de Drive detecta si entres per <code>127.0.0.1</code> i ofereix canviar a <code>localhost</code> en 1 clic.</li>
+            <li><b>⚡ Auditoria FFmpeg Local &amp; CUDA:</b> corregit el padding de 32 px a <code>overlay_cuda</code> (dimensions exactes sense franja verda), eliminades les cantonades negres a <b>Linear + Horizon Lock</b> (LUT ampliada), etiquetes BT.709, flags de qualitat AQ per a NVENC/AMF/QSV/VideoToolbox i gestió estricta de rangs HTTP <code>206/416</code>.</li>
+            <li><b>🛠️ Poliment UX i estabilitat Frontend:</b> títol del modal d'exportació dinàmic (<code>GPU FFmpeg</code> vs <code>WebCodecs GPU</code>) amb diagnòstic <code>QP / VBR</code>, botons de retall a la pestanya <b>Moments</b> sincronitzats amb Multi-Clip, eliminats possibles <i>stack overflows</i> en vídeos llargs (&gt;60.000 punts GPS), fuites de Blob URLs, coordenades <code>N/S · E/W</code>, clipping exacte amb cantonades personalitzades i zones GPS reparades en Mode Web.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v3.1.3 — Exportació WebCodecs Nítida a 1080p/59.94fps (Sense Blocs al Cel)</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>🎬 Correcció crítica de keyframes NTSC (<code>59.94 / 29.97 fps</code>):</b> l'interval de keyframes ara s'arrodoneix a un enter exacte (GOP d'1 segon), solucionant el bug que feia emetre només 1 keyframe a l'inici i provocava blocs i degradats trencats al cel.</li>
             <li><b>Bitrate perceptual calibrat (<code>area^0.72</code>):</b> puja el bitrate de <b>1080p60 Ultra</b> de ~18 Mbps a <b>~30 Mbps</b> (i 1440p60 a ~45 Mbps) perquè el codificador GPU en 1 passada del navegador mantingui el cel i la neu nets.</li>
@@ -604,6 +613,6 @@
 
   <div class="toast" id="toastEl"></div>
 
-  <script type="module" src="./js/app.js?v=313"></script>
+  <script type="module" src="./js/app.js?v=314"></script>
 </body>
 </html>

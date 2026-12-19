@@ -19,7 +19,8 @@ def main() -> None:
     args = parser.parse_args()
 
     root_dir = Path(__file__).resolve().parent
-    url = f"http://{args.host}:{args.port}"
+    browser_host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
+    url = f"http://{browser_host}:{args.port}"
 
     if not args.no_browser:
         def _open():
