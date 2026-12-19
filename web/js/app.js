@@ -6,7 +6,7 @@ import { WIDGET_CATALOG, getCatalogItem, renderHudFrame, setTileLoadedCallback, 
 import { renderTimeline, formatHoverTooltip, renderGpsDiffLab, hitTestTimelineTrim } from "./timeline.js?v=312";
 import { extractGpmfFromBrowserFile, processTelemetryBrowser, buildDataExportBlob, createDemoTelemetryRaw } from "./gpmf-browser.js?v=312";
 import { WebGLLensRenderer, LENS_PRESETS, ASPECT_RATIOS, DEFAULT_LENS_CONFIG, isLensPipelineActive } from "./lens-webgl.js?v=312";
-import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=312";
+import { exportVideoInBrowser, computeWebExportDimensions, probeWebEncoderSupport, computeTargetBitrateBps, detectMp4VideoFps } from "./web-exporter.js?v=313";
 import { fetchSkiPistesForBounds, matchTrackToPistes, getDemoPisteTimeline } from "./ski-pistes.js?v=312";
 import { initCloudDrive, scheduleCloudPush } from "./cloud-drive.js?v=312";
 
@@ -2860,10 +2860,12 @@ function updateExportSummary() {
   const seq = ++_summaryProbeSeq;
   probeWebEncoderSupport(dims.width, dims.height, outFps, quality, $("expCodec").value).then((info) => {
     if (seq !== _summaryProbeSeq || !info) return;
+    const codecTag = info.codec.startsWith("hvc1") ? "HEVC" : "H.264";
+    const modeTag = info.latencyMode === "realtime" ? " · realtime" : "";
     if (info.hwMode === "prefer-hardware") {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU`;
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚡ GPU (${codecTag}${modeTag})`;
     } else {
-      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ CPU (per NVENC 3× ràpid usa start_gotelem.bat)`;
+      $("expSummaryInfo").textContent = `${baseTxt} · ⚠️ CPU (${codecTag} · per NVENC 3× ràpid usa start_gotelem.bat)`;
     }
   }).catch(() => {});
 }

@@ -334,14 +334,15 @@ async function selectDecoderConfig(videoTrack) {
   return null;
 }
 
-// Calibrated VBR bitrate target: razor-sharp 4K snow without blowing up to 6 GB!
-// 4K30 Ultra ~52 Mbps (~2.0 GB/5m), High ~34 Mbps (~1.3 GB/5m), Medium ~20 Mbps (~0.8 GB/5m)
-// 4K60 Ultra ~72 Mbps (~2.8 GB/5m), High ~48 Mbps (~1.9 GB/5m), Medium ~28 Mbps (~1.1 GB/5m)
+// Calibrated perceptual VBR bitrate target: crisp sky & snow in 1-pass hardware WebCodecs!
+// Sublinear area^0.72 scaling keeps 1080p/1440p sharp instead of starving them at 18 Mbps.
+// 4K60 Ultra ~80 Mbps, High ~50 Mbps | 1080p60 Ultra ~30 Mbps, High ~18 Mbps, Medium ~11 Mbps
 export function computeTargetBitrateBps(w, h, fps, quality = "high") {
-  const areaScale = Math.max(0.16, (w * h) / (3840 * 2160));
+  const areaRatio = Math.max(0.11, (w * h) / (3840 * 2160));
+  const perceptualScale = Math.pow(areaRatio, 0.72);
   const fpsScale = fps >= 50 ? 1.38 : 1.0;
-  const base4k30 = quality === "ultra" ? 52_000_000 : quality === "high" ? 34_000_000 : 20_000_000;
-  return Math.max(5_000_000, Math.min(85_000_000, Math.round(base4k30 * areaScale * fpsScale)));
+  const base4k30 = quality === "ultra" ? 58_000_000 : quality === "high" ? 36_000_000 : 22_000_000;
+  return Math.max(6_000_000, Math.min(85_000_000, Math.round(base4k30 * perceptualScale * fpsScale)));
 }
 
 // ---- Probe Best Supported Hardware WebCodecs Encoder Config (Crisp Quality + Controlled File Size!) ----
@@ -540,8 +541,9 @@ export async function exportVideoInBrowser({
   encoder.configure(encConfig);
 
   const frameDurUs = Math.round(1_000_000 / outFps);
-  // 2-second GOP balances crisp snow detail with compact file size (avoids 6 GB keyframe bloat!)
-  const keyInterval = outFps * 2;
+  // Integer 1-second GOP (must be Math.round so NTSC 59.94/29.97fps still emits keyframes!)
+  // Prevents macroblocking / sky banding in 1-pass hardware WebCodecs and gives instant seeking.
+  const keyInterval = Math.max(1, Math.round(outFps));
   let lastHudBucket = -1;
   const encodeExtraOpts = {};
 
