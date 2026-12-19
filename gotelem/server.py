@@ -277,7 +277,7 @@ def make_handler(state: GoTelemState):
                 if path == "/api/info":
                     self._send_json({
                         "app": "GoTelem Studio",
-                        "version": "3.1.5",
+                        "version": "3.1.6",
                         "root_dir": str(state.root_dir),
                         "exports_dir": str(state.exports_dir),
                         "encoder": detect_hardware_encoder(),

@@ -525,7 +525,7 @@ export async function exportVideoInBrowser({
         end: Math.max((trimStart || 0) + 0.25, trimEnd || fullDur),
       }]);
 
-  let encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec, true);
+  let encChoice = await probeWebEncoderSupport(reqDims.width, reqDims.height, outFps, quality, codec, false);
   if (!encChoice) {
     throw new Error("El navegador no suporta WebCodecs MP4 (usa Chrome/Edge actualitzat o el servidor local start_gotelem.bat).");
   }
