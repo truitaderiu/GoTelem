@@ -24,7 +24,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.2</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.3</button>
         </div>
 
         <div class="video-switcher-group">
@@ -502,7 +502,15 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.2 — HyperView &amp; SuperView Calibrats Píxel a Píxel sobre GoPro Quik (0,6 px RMSE)</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.3 — Exportació WebCodecs Nítida a 1080p/59.94fps (Sense Blocs al Cel)</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>🎬 Correcció crítica de keyframes NTSC (<code>59.94 / 29.97 fps</code>):</b> l'interval de keyframes ara s'arrodoneix a un enter exacte (GOP d'1 segon), solucionant el bug que feia emetre només 1 keyframe a l'inici i provocava blocs i degradats trencats al cel.</li>
+            <li><b>Bitrate perceptual calibrat (<code>area^0.72</code>):</b> puja el bitrate de <b>1080p60 Ultra</b> de ~18 Mbps a <b>~30 Mbps</b> (i 1440p60 a ~45 Mbps) perquè el codificador GPU en 1 passada del navegador mantingui el cel i la neu nets.</li>
+            <li><b>Diagnòstic transparent al modal d'exportació:</b> ara el resum mostra exactament quin còdec i mode ha acceptat el navegador (p. ex. <code>⚡ GPU (HEVC)</code>, <code>H.264</code> o <code>realtime</code>).</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v3.1.2 — HyperView &amp; SuperView Calibrats Píxel a Píxel sobre GoPro Quik (0,6 px RMSE)</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>🔭 Rèplica exacta de la malla 2D de GoPro Quik:</b> calibrat mitjançant flux òptic dens (342.000 píxels reals <code>8:7 Wide → Quik HyperView</code>) amb corba hiperbòlica <code>asinh(3.15·x)</code> + compensació 2D de cantonades (error medià de <b>0,48 px</b> respecte a Quik!).</li>
             <li><b>Centre 1:1 natural i moviment ultra-suau:</b> manté les proporcions reals al centre (<code>0,98×</code>) i estabilitza l'estirament als laterals en un altiplà suau (<code>~2,6×</code>, 29× menys acceleració que l'antiga corba sinusoïdal).</li>
