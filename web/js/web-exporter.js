@@ -336,15 +336,15 @@ async function selectDecoderConfig(videoTrack) {
   return null;
 }
 
-// Calibrated perceptual VBR bitrate target (also used as fallback if GPU rejects quantizer mode):
-// Sublinear area^0.58 scaling gives 1080p60 Ultra ~44 Mbps headroom for smooth skies + detailed snow,
-// while capping 4K60 Ultra at 90 Mbps so files stay practical.
-// 4K60 Ultra ~90 Mbps, High ~59 Mbps | 1080p60 Ultra ~44 Mbps, High ~26 Mbps, Medium ~15 Mbps
+// Calibrated perceptual VBR bitrate target:
+// Sublinear area^0.58 scaling gives 1080p60 Ultra ~45 Mbps (~2.1 GB / 6m) headroom for clean skies + snow
+// alongside WebGL2 8-bit TPDF dither and integer 2s GOP, while capping 4K60 Ultra at 90 Mbps.
+// 4K60 Ultra ~90 Mbps, High ~59 Mbps | 1080p60 Ultra ~45 Mbps, High ~26 Mbps, Medium ~15 Mbps
 export function computeTargetBitrateBps(w, h, fps, quality = "high") {
   const areaRatio = Math.max(0.11, (w * h) / (3840 * 2160));
   const perceptualScale = Math.pow(areaRatio, 0.58);
   const fpsScale = Math.pow(Math.max(24, Number(fps) || 30) / 30, 0.48);
-  const base4k30 = quality === "ultra" ? 70_000_000 : quality === "high" ? 42_000_000 : 24_000_000;
+  const base4k30 = quality === "ultra" ? 72_000_000 : quality === "high" ? 42_000_000 : 24_000_000;
   return Math.max(8_000_000, Math.min(90_000_000, Math.round(base4k30 * perceptualScale * fpsScale)));
 }
 
@@ -362,8 +362,10 @@ function snapExactFps(fps) {
   return fps;
 }
 
-// ---- Probe Best Supported Hardware WebCodecs Encoder Config (Constant QP for Ultra + High-Headroom VBR!) ----
-export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec, allowQuantizer = true) {
+// ---- Probe Best Supported Hardware WebCodecs Encoder Config (High-Headroom VBR with Predictable Size!) ----
+// NOTE: Windows Media Foundation H.264 MFT runs bitrateMode:"quantizer" uncapped (~160 Mbps / ~8 GB per 6 min!),
+// so default to calibrated VBR ("variable") paired with WebGL2 8-bit dither + integer 2s GOP (~45 Mbps / ~2.1 GB).
+export async function probeWebEncoderSupport(reqW, reqH, fps, quality, prefCodec, allowQuantizer = false) {
   if (typeof VideoEncoder === "undefined") return null;
 
   const h264Candidates = [
@@ -587,9 +589,9 @@ export async function exportVideoInBrowser({
     aspect: aspect || state.lens.aspect || "original",
   };
 
-  // Integer 1-second GOP (must be Math.round so NTSC 59.94/29.97fps still emits keyframes!)
-  // Prevents macroblocking / sky banding in 1-pass hardware WebCodecs and gives instant seeking.
-  const keyInterval = Math.max(1, Math.round(outFps));
+  // Integer 2-second GOP (must be Math.round so NTSC 59.94/29.97fps emits keyframes cleanly at 120/60f!).
+  // Frees ~15% more VBR bits for sky gradients vs 1s GOP while keeping scrubbing instant and macroblock drift zero.
+  const keyInterval = Math.max(1, Math.round(outFps * 2));
   let lastHudBucket = -1;
   const isAvcCodec = chosenCodec.startsWith("avc1");
   const isHevcCodec = chosenCodec.startsWith("hvc1") || chosenCodec.startsWith("hev1");

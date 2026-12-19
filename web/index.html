@@ -24,7 +24,7 @@
         <div class="brand">
           <img src="./assets/logo.svg" alt="GoTelem" class="brand-logo" />
           <span>GoTelem</span>
-          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.4</button>
+          <button type="button" id="btnVersionHistory" class="version-badge" title="Historial de versions i novetats">v3.1.5</button>
         </div>
 
         <div class="video-switcher-group">
@@ -502,7 +502,13 @@
       </div>
       <div class="modal-body" style="line-height:1.55;font-size:12.5px;">
         <div class="prop-group">
-          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.4 — Qualitat Constant QP + Dither al Cel, Google Drive OAuth en Local i Auditoria Completa</div>
+          <div style="font-weight:800;color:var(--accent);margin-bottom:4px;">v3.1.5 — Mida Equilibrada en WebCodecs Ultra (~2 GB vs 8 GB) + Cel Net</div>
+          <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
+            <li><b>📦 Adéu als fitxers gegants de 7–8 GB en Mode Web:</b> Windows Media Foundation dispara el mode <code>quantizer</code> fins a ~160 Mbps; ara <b>Ultra</b> fa servir <b>VBR calibrat d'alt marge (~45 Mbps a 1080p60 ≈ ~2,1 GB per 6 minuts)</b> combinat amb el <b>dither triangular WebGL2</b> i un <b>GOP enter de 2 segons</b> (120 fotogrames exactes a 59,94 fps), mantenint el cel net amb una mida 3,5× més compacta i previsible abans d'exportar.</li>
+          </ul>
+        </div>
+        <div class="prop-group">
+          <div style="font-weight:800;color:var(--text);margin-bottom:4px;">v3.1.4 — Qualitat Constant QP + Dither al Cel, Google Drive OAuth en Local i Auditoria Completa</div>
           <ul style="margin:0;padding-left:18px;color:var(--text-muted);">
             <li><b>🎬 WebCodecs GPU sense blocs al cel (<code>QP 21/22</code> + Dither WebGL2 + Muxer BT.709):</b> mode <b>Ultra</b> amb quantitzador constant (<code>QP 21</code> H.264 / <code>QP 22</code> HEVC) amb retorn segur a VBR calibrat (44 Mbps a 1080p60 / 90 Mbps a 4K60), dither triangular 8-bit al shader WebGL2 per eliminar el banding del cel, composició premultiplicada del HUD sense halos foscos, correcció crítica de detecció Annex-B al muxer MP4, etiqueta de color BT.709 (<code>colr</code>) i sincronització NTSC exacta (<code>60000/1001</code>).</li>
             <li><b>☁️ Google Drive OAuth llest en Mode Local (<code>localhost</code>):</b> <code>start_gotelem.py</code>/<code>.bat</code>/<code>.command</code> ara obren <code>http://localhost:8765</code> en lloc de <code>127.0.0.1</code> (evitant <code>Error 400: origin_mismatch</code>), i el popover de Drive detecta si entres per <code>127.0.0.1</code> i ofereix canviar a <code>localhost</code> en 1 clic.</li>
@@ -613,6 +619,6 @@
 
   <div class="toast" id="toastEl"></div>
 
-  <script type="module" src="./js/app.js?v=314"></script>
+  <script type="module" src="./js/app.js?v=315"></script>
 </body>
 </html>
